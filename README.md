@@ -363,7 +363,23 @@ not live chunking. The Opus checkmark describes the actual upload format, not ju
 requested setting. Missing stages are not zero-time successes. File sizes exclude multipart
 overhead and do not confirm that every byte was sent.
 
-The current table holds up to 20 results. **Clear table** removes only these unsaved rows.
+Current and saved tables also show **recognition ms per 10 seconds of prepared audio**
+and **cleanup ms per 100 recognized input characters**, alongside the original milliseconds.
+Cleanup counts Unicode characters after transcription normalization and before cleanup rules,
+not the final output or full model prompt. Details shows the input character count.
+These are scaled wall-time measurements, not predictions: setup, retries, and other fixed
+costs still affect them. Failed/skipped stages and missing or empty denominators show **N/A**;
+a genuinely measured zero remains zero. Existing saved tables gain these columns without
+needing to rerun their recordings.
+
+The current table holds up to 20 results; older **unsaved** rows are removed as new tests
+finish. **Clear table** removes only these unsaved rows. Saved tables never expire and
+are not automatically pruned: reaching the 10-table limit refuses new saves instead of
+replacing older tables. The Testing page shows the exact encrypted storage file path.
+If a previously loaded file disappears, reloading retains the loaded tables and reports
+an error instead of silently clearing them; further saves and deletes wait for recovery.
+Restore the original file at the displayed path and reload to retry. A fresh launch with
+no archive cannot distinguish a first use from a file that disappeared before startup.
 Give the table an optional name and choose **Save table & start new** to keep its transcripts,
 configuration and timings across restarts and start an empty table. Up to 10 saved tables
 appear in separate sections below; they can be collapsed or explicitly deleted. Saving and
@@ -422,6 +438,25 @@ install Ollama and pull the chosen model separately. Use Own server for a differ
 Connection checks do not submit inference requests and do not prove that a selected model
 or API key can perform paid inference. Anthropic uses its native Messages protocol.
 
+**Cerebras** is a cleanup-only provider at `https://api.cerebras.ai/v1`. Create an API key
+in the [Cerebras Cloud Console](https://cloud.cerebras.ai), save it under **Credentials >
+Cerebras**, then select **Cleanup > Server with API key > Cerebras**. The default is
+**Qwen 3.8 27B** with reasoning disabled; **GPT OSS 120B** is also available with low
+reasoning. Reasoning stays separate from the final answer, but still consumes the output
+token budget on GPT OSS. Availability and quotas depend on your Cerebras account.
+Saved Cerebras connections support **Discover models** and manual model IDs using their
+own keys; unrecognized models are unclassified and require compatibility checking.
+Connection checks use the non-inference `/models` endpoint, not a paid completion.
+
+**Cleanup > Server with API key > OpenRouter** loads OpenRouter's live model catalog
+automatically. Search by name or ID, choose a model, or use **Refresh models** to reload the
+list. The provider-default catalog is public and can be browsed without an API key or a
+saved connection; actual cleanup still uses your OpenRouter key from Credentials. Models
+with sufficient text/parameter metadata are shown by default; **Show unclassified models** and
+**Manual model ID (advanced)** cover other choices whose compatibility needs checking.
+Search and refresh preserve the selected model, including IDs absent from the catalog.
+If discovery fails, the current choice and the last loaded list (or presets) remain available.
+
 <details>
 <summary>Saved connections and model discovery</summary>
 
@@ -432,7 +467,9 @@ connection separately under Engine and Cleanup. **Provider default** preserves t
 Credentials workflow. Selected connections cannot be removed from the UI until deselected.
 
 **Discover models** makes one catalog GET using that connection's key, never an inference
-request. Known operation capabilities are shown separately for speech and cleanup; models
+request. The OpenRouter cleanup picker also loads its selected connection's catalog
+automatically and provides search and refresh. Known operation capabilities are shown
+separately for speech and cleanup; models
 without sufficient capability information are explicitly unclassified. Discovery is bounded
 to one page and 1,024 model IDs, reports truncation, and does not prove inference access,
 pricing or compatibility with every model's parameters. Curated presets and an explicit

@@ -22,6 +22,7 @@ import { availableConnections, chooseConnection, eligibleModels } from "./connec
 import { ConnectionsPage } from "./pages/Connections";
 import { BASH_EXAMPLE, instructionIssue, instructionKeyword, InstructionsPage } from "./pages/Instructions";
 import "./history.test";
+import "./connections.test";
 import { progress, ProgressRing } from "../bubble/fire";
 import { CleanupModelImports } from "./modelImports";
 
@@ -108,7 +109,9 @@ test("comparable estimates use backend reference units and distinguish data sour
     { ...base, id: "legacy", speech: "Legacy model", recognitionSamples: 0, recognitionSource: "legacy", cleanup: "Rules only", cleanupMs: 0, totalMs: 2500, cleanupSamples: 0, cleanupSource: "notNeeded" },
   ] };
   const before = structuredClone(comparison);
-  const html = renderToStaticMarkup(<HistoryEstimateTable comparison={comparison} />);
+  const sort = { key: "totalMs", direction: "ascending" } as const;
+  const onSort = () => assert.fail("SSR must not change sorting");
+  const html = renderToStaticMarkup(<HistoryEstimateTable comparison={comparison} sort={sort} onSort={onSort} />);
   assert.match(html, /10 seconds of audio \+ 100 text characters/);
   assert.match(html, /Unicode, not words or tokens/);
   assert.match(html, /ms \/ 10 s audio/);
@@ -123,10 +126,67 @@ test("comparable estimates use backend reference units and distinguish data sour
   assert.match(html, /not necessarily better recognition or cleanup quality/);
   assert.ok(html.indexOf("Legacy model") < html.indexOf("Whisper Small"), "fastest reference total comes first");
   assert.deepEqual(comparison, before, "display sorting does not mutate fetched data");
-  const differentReference = renderToStaticMarkup(<HistoryEstimateTable comparison={{ ...comparison, referenceAudioMs: 20000, referenceChars: 250 }} />);
+  const differentReference = renderToStaticMarkup(<HistoryEstimateTable comparison={{ ...comparison, referenceAudioMs: 20000, referenceChars: 250 }} sort={sort} onSort={onSort} />);
   assert.match(differentReference, /20 seconds of audio \+ 250 text characters/);
   assert.match(differentReference, /ms \/ 20 s audio/);
   assert.match(differentReference, /ms \/ 250 characters/);
+});
+
+test("comparable estimate headers sort every column in both directions without mutating rows", () => {
+  const base: HistoryComparisons["rows"][number] = { id: "a", speech: "alpha", cleanup: "Zulu",
+    dictations: 2, recognitionMs: 100, cleanupMs: 0, totalMs: 100,
+    recognitionSamples: 1, cleanupSamples: 0, recognitionSource: "learned", cleanupSource: "notNeeded" };
+  const comparison: HistoryComparisons = { referenceAudioMs: 10000, referenceChars: 100, rows: [
+    { ...base, id: "c", speech: "Charlie", cleanup: "beta", dictations: 30, recognitionMs: 30, cleanupMs: 100, totalMs: 130 },
+    { ...base, id: "b", speech: "Beta", cleanup: "alpha", dictations: 10, recognitionMs: 2, cleanupMs: 2, totalMs: 4 },
+    base,
+  ] };
+  const original = structuredClone(comparison);
+  let sort: ComponentProps<typeof HistoryEstimateTable>["sort"] = { key: "totalMs", direction: "ascending" };
+  const headers = new Map<string, ComponentProps<"button">>();
+  let order: string[] = [];
+  const renderTable = () => {
+    headers.clear(); order = [];
+    const tree = HistoryEstimateTable({ comparison, sort, onSort: (next) => { sort = next; } });
+    const visit = (node: React.ReactNode, body = false) => {
+      if (!React.isValidElement<{ children?: React.ReactNode; "aria-label"?: string }>(node)) return;
+      if (node.type === "button") headers.set(node.props["aria-label"]!, node.props as ComponentProps<"button">);
+      if (body && node.type === "tr") order.push(String(node.key));
+      React.Children.forEach(node.props.children, (child) => visit(child, body || node.type === "tbody"));
+    };
+    visit(tree);
+    return renderToStaticMarkup(tree);
+  };
+  assert.match(renderTable(), /aria-sort="ascending"/);
+  assert.deepEqual(order, ["b", "a", "c"], "Combined ascending remains the default");
+  const expected = [
+    ["speech", "Speech engine / Model", ["a", "b", "c"]],
+    ["cleanup", "Cleanup method / Model", ["b", "c", "a"]],
+    ["dictations", "Dictations", ["a", "b", "c"]],
+    ["recognitionMs", "Recognition", ["b", "c", "a"]],
+    ["cleanupMs", "Cleanup model", ["a", "b", "c"]],
+    ["totalMs", "Combined", ["b", "a", "c"]],
+  ] as const;
+  for (const [key, label, ascending] of expected) {
+    headers.get(`Sort by ${label}, ascending`)!.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+    let html = renderTable();
+    assert.deepEqual(sort, { key, direction: "ascending" });
+    assert.deepEqual(order, ascending);
+    assert.match(html, new RegExp(`Sorted by ${label}, ascending`));
+    headers.get(`Sort by ${label}, descending`)!.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+    html = renderTable();
+    assert.deepEqual(order, [...ascending].reverse());
+    assert.equal((html.match(/aria-sort="descending"/g) ?? []).length, 1);
+    assert.equal((html.match(/aria-sort="none"/g) ?? []).length, 5);
+  }
+  comparison.rows = comparison.rows.map((row) => ({ ...row, totalMs: 100 }));
+  renderTable();
+  assert.deepEqual(order, ["a", "b", "c"], "Equal values use stable ID order in either direction");
+  headers.get("Sort by Combined, ascending")!.onClick!({} as React.MouseEvent<HTMLButtonElement>);
+  renderTable();
+  assert.deepEqual(order, ["a", "b", "c"]);
+  assert.deepEqual(original.rows.map((row) => row.id), ["c", "b", "a"]);
+  assert.deepEqual(comparison.rows.map((row) => row.id), ["c", "b", "a"]);
 });
 
 test("everyday timing table follows history opt-in and filters", (t) => {
@@ -873,6 +933,36 @@ test("Custom cleanup directs both platforms to address-scoped Credentials", (t) 
   assert.equal(seeded, 2, "Seed only the provider list in each platform render");
 });
 
+test("Cleanup exposes the default OpenRouter picker without saved connections or a key", (t) => {
+  const models = [{ id: "preset/model", label: "Preset model", note: "Fallback" }];
+  const providers: ChatProvider[] = [
+    { id: "openrouter", name: "OpenRouter", models, hasKey: false },
+    { id: "openai", name: "OpenAI", models, hasKey: false },
+    { id: "custom", name: "Custom", models: [], hasKey: false },
+  ];
+  const useState = React.useState;
+  // SSR skips chat_providers; seed only its empty-list state, not page hook positions.
+  t.mock.method(React, "useState", ((initial: unknown) => useState(Array.isArray(initial) && initial.length === 0 ? providers : initial)) as typeof React.useState);
+  for (const provider of ["openrouter", "openai", "custom"]) {
+    const p = props("linux", { cleanup: { ...settings.cleanup, engine: "server", provider, model: "preset/model" } });
+    assert.deepEqual(p.s.connections, []);
+    assert.equal(p.s.cleanup.connectionId, null);
+    const html = render(CleanupPage, p);
+    assert.match(html, /value="" selected="">Provider default/);
+    if (provider === "openrouter") {
+      assert.match(html, /aria-label="Search OpenRouter models"/);
+      assert.match(html, /aria-label="OpenRouter cleanup model"/);
+      assert.match(html, /value="preset\/model" selected=""/);
+      assert.match(html, />Refresh models</);
+      assert.match(html, /no API key is needed to browse/);
+      assert.match(html, /Manual model ID \(advanced\)/);
+    } else {
+      assert.doesNotMatch(html, /Search OpenRouter models|Refresh models|Manual model ID \(advanced\)/);
+      assert.match(html, provider === "openai" ? /aria-label="Cleanup model"/ : /aria-label="Cleanup model ID"/);
+    }
+  }
+});
+
 test("Credentials manages Tinfoil with a local engine without saving any settings", () => {
   for (const platform of ["linux", "windows"] as const) {
     const p = props(platform, { engine: "local", cleanup: { ...settings.cleanup, engine: "server", provider: "tinfoil" } });
@@ -1108,6 +1198,46 @@ test("Empty recorder shows manual fallback and capability diagnostics without a 
   assert.match(html, /Lock and suspend/);
   assert.match(html, /Persistent history is off/);
   assert.doesNotMatch(html, />Copy</);
+});
+
+test("Cerebras is available for cleanup, credentials and named connections but never speech", (t) => {
+  const chat: ChatProvider = { id: "cerebras", name: "Cerebras", hasKey: false, models: [
+    { id: "qwen-3.8-27b", label: "Qwen 3.8 27B", note: "recommended for cleanup; reasoning off" },
+    { id: "gpt-oss-120b", label: "GPT OSS 120B", note: "low reasoning" },
+  ] };
+  const useState = React.useState;
+  t.mock.method(React, "useState", ((initial: unknown) =>
+    useState(Array.isArray(initial) && initial.length === 0 ? [chat] : initial)
+  ) as typeof React.useState);
+  for (const platform of ["linux", "windows"] as const) {
+    const p = props(platform, { cleanup: { ...settings.cleanup, engine: "server", provider: "cerebras", model: "qwen-3.8-27b" } });
+    p.ov.providers.push({ id: "cerebras", name: "Cerebras", baseUrl: "https://api.cerebras.ai/v1", hasKey: false,
+      needsKey: true, keyUrl: "https://cloud.cerebras.ai", models: [], supportsSpeech: false, supportsCleanup: true });
+    const before = structuredClone(p.s);
+    const cleanup = render(CleanupPage, p);
+    assert.match(cleanup, /value="cerebras" selected="">Cerebras/);
+    assert.match(cleanup, /value="qwen-3.8-27b" selected="">Qwen 3.8 27B/);
+    assert.match(cleanup, /value="gpt-oss-120b">GPT OSS 120B/);
+    assert.match(cleanup, /reasoning off/);
+    assert.match(cleanup, /No Cerebras key yet/);
+    const credentials = render(CredentialsPage, p);
+    assert.match(credentials, /Cerebras/);
+    assert.match(credentials, /aria-label="Cerebras API key"/);
+    assert.match(credentials, /Smart cleanup only/);
+    assert.match(credentials, />Get a key</);
+    assert.doesNotMatch(render(EnginePage, p), /value="cerebras"|Qwen 3\.8|GPT OSS/);
+    assert.deepEqual(p.s, before);
+    p.s.connections = [{ id: "conn_cerebras", name: "Cerebras account", provider: "cerebras", baseUrl: "https://api.cerebras.ai/v1" }];
+    assert.equal(availableConnections(p.s.connections, p.ov.providers, "speech").length, 0);
+    assert.equal(availableConnections(p.s.connections, p.ov.providers, "cleanup").length, 1);
+    p.s.cleanup.connectionId = "conn_cerebras";
+    const saved = render(CleanupPage, p);
+    assert.match(saved, /Cerebras account/);
+    assert.match(saved, /Discover models/);
+    assert.match(saved, /Manual model ID/);
+    assert.match(saved, /using this connection&#x27;s key/);
+    assert.doesNotMatch(saved, /Uses the Cerebras key/);
+  }
 });
 
 test("Tinfoil exposes speech and cleanup models without claiming key or enclave verification", (t) => {

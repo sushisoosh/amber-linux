@@ -65,3 +65,9 @@ pub async fn discover_connection_models(app: AppHandle, connection: Connection, 
         connections::discover(&connection, &key).map_err(|e| e.message)
     }).await.map_err(|_| "The model discovery worker failed.".to_string())?
 }
+
+#[tauri::command]
+pub async fn discover_openrouter_models() -> Result<Discovery, String> {
+    tauri::async_runtime::spawn_blocking(|| connections::discover_openrouter().map_err(|e| e.message))
+        .await.map_err(|_| "The model discovery worker failed.".to_string())?
+}

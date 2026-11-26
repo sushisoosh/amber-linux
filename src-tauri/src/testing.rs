@@ -25,7 +25,9 @@ pub struct Testing(Mutex<Inner>, PathBuf);
 impl Testing {
     pub fn new(path: PathBuf) -> Self {
         crate::secrets::register(&path);
-        Self(Mutex::new(Inner::default()), path)
+        let mut inner = Inner::default();
+        inner.session.table_storage_path = Some(path.to_string_lossy().into_owned());
+        Self(Mutex::new(inner), path)
     }
 
     pub fn snapshot(&self) -> Session { self.0.lock().unwrap().session.snapshot() }
@@ -71,7 +73,7 @@ fn store_transaction(transaction: TableTransaction, reload: bool, store: &impl T
                 let plain = zeroize::Zeroizing::new(plain);
                 Tables::from_bytes(&plain)?
             }
-            None => Tables::default(),
+            None => return transaction.restore_missing(),
         };
         transaction.restore(tables)
     } else {
@@ -331,6 +333,63 @@ mod tests {
     }
 
     fn save(name: &str) -> TableChange { TableChange::Save { name: name.into(), at: 200 } }
+
+    #[test]
+    fn missing_reload_keeps_rows_blocks_writes_and_recovers_when_archive_returns() {
+        let store = Store::default();
+        let live = testing();
+        change(&live, &store, TableChange::Reload).unwrap();
+        add(&live);
+        change(&live, &store, save("Saved")).unwrap();
+        add(&live);
+        let before = live.snapshot();
+        let original = store.data.lock().unwrap().take();
+        for _ in 0..2 {
+            assert!(change(&live, &store, TableChange::Reload).unwrap_err().contains("archive is missing"));
+            assert!(change(&live, &store, save("Blocked")).is_err());
+            assert!(change(&live, &store, TableChange::Delete(1)).is_err());
+            let after = live.snapshot();
+            assert_eq!(serde_json::to_value(&after.saved_tables).unwrap(), serde_json::to_value(&before.saved_tables).unwrap());
+            assert_eq!(serde_json::to_value(&after.results).unwrap(), serde_json::to_value(&before.results).unwrap());
+            assert!(!after.table_busy);
+            assert!(after.table_storage_error.is_some());
+            assert!(store.data.lock().unwrap().is_none());
+            assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+        }
+        *store.data.lock().unwrap() = original;
+        change(&live, &store, TableChange::Reload).unwrap();
+        assert!(live.snapshot().table_storage_error.is_none());
+        assert_eq!(serde_json::to_value(&live.snapshot().results).unwrap(), serde_json::to_value(&before.results).unwrap());
+        assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+        change(&live, &store, save("Recovered")).unwrap();
+        assert_eq!(live.snapshot().saved_tables.len(), 2);
+    }
+
+    #[test]
+    fn repeated_restarts_preserve_all_ten_tables_and_limit_rejection_writes_nothing() {
+        let store = Store::default();
+        for count in 1..=10 {
+            let live = testing();
+            change(&live, &store, TableChange::Reload).unwrap();
+            assert_eq!(live.snapshot().saved_tables.len(), count - 1);
+            add(&live);
+            change(&live, &store, save(&format!("Table {count}"))).unwrap();
+            assert_eq!(live.snapshot().saved_tables.len(), count);
+        }
+        let original = store.data.lock().unwrap().clone();
+        for _ in 0..3 {
+            let live = testing();
+            change(&live, &store, TableChange::Reload).unwrap();
+            let before = live.snapshot();
+            assert_eq!(before.saved_tables.iter().map(|table| table.id).collect::<Vec<_>>(), (1..=10).rev().collect::<Vec<_>>());
+            let current = add(&live);
+            assert!(change(&live, &store, save("Over limit")).unwrap_err().contains("limit reached"));
+            assert_eq!(serde_json::to_value(&live.snapshot().saved_tables).unwrap(), serde_json::to_value(&before.saved_tables).unwrap());
+            assert_eq!(live.snapshot().results[0].id, current);
+            assert_eq!(*store.data.lock().unwrap(), original);
+            assert_eq!(store.writes.load(Ordering::SeqCst), 10);
+        }
+    }
 
     #[test]
     fn explicit_save_is_the_only_recording_persistence_and_restart_has_no_audio() {

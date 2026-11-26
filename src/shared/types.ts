@@ -370,6 +370,11 @@ export interface TestResult {
   preparedAudioMs: number;
   recognitionMs: number | null;
   cleanupMs: number | null;
+  normalized?: {
+    recognitionMsPer10s: number | null;
+    cleanupMsPer100Chars: number | null;
+    cleanupInputChars: number;
+  } | null;
   attempts: { engine: TestEngine; ms: number; error: string | null; upload: UploadStats | null }[];
   actualEngine: TestEngine | null;
   cleanupEngine: TestEngine | null;
@@ -398,6 +403,7 @@ export interface TestingState {
   savedTables: SavedTestTable[];
   tableBusy: boolean;
   tableStorageError: string | null;
+  tableStoragePath?: string | null;
   audioBytes: number;
   recordingCount: number;
 }

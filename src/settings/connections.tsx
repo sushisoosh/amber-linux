@@ -42,7 +42,8 @@ export function ConnectionChoice({ s, ov, save, go, purpose, cleanupProviders = 
   </>;
 }
 
-export function useModelDiscovery(connection: Connection) {
+export function useModelDiscovery(connection: Connection | "openrouter", autoDiscover = false) {
+  const saved = connection === "openrouter" ? null : connection;
   const [result, setResult] = useState<ModelDiscovery | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -53,21 +54,14 @@ export function useModelDiscovery(connection: Connection) {
     setError(null);
     setBusy(false);
   };
-  useEffect(() => {
-    invalidate();
-    let active = true;
-    const subscription = listen<string>("connection-key-changed", (event) => {
-      if (active && event.payload === connection.id) invalidate();
-    });
-    return () => { active = false; generation.current++; void subscription.then((unlisten) => unlisten()).catch(() => {}); };
-  }, [connection.id, connection.provider, connection.baseUrl, connection.name]);
   const discover = async () => {
     const mine = ++generation.current;
     setBusy(true);
     setError(null);
-    setResult(null);
     try {
-      const next = await invoke<ModelDiscovery>("discover_connection_models", { connection, key: null });
+      const next = saved
+        ? await invoke<ModelDiscovery>("discover_connection_models", { connection: saved, key: null })
+        : await invoke<ModelDiscovery>("discover_openrouter_models");
       if (mine === generation.current) setResult(next);
     } catch (e) {
       if (mine === generation.current) setError(String(e));
@@ -75,34 +69,59 @@ export function useModelDiscovery(connection: Connection) {
       if (mine === generation.current) setBusy(false);
     }
   };
+  useEffect(() => {
+    invalidate();
+    if (autoDiscover) void discover();
+    let active = true;
+    const subscription = saved ? listen<string>("connection-key-changed", (event) => {
+      if (active && event.payload === saved.id) {
+        invalidate();
+        if (autoDiscover) void discover();
+      }
+    }) : null;
+    return () => { active = false; generation.current++; void subscription?.then((unlisten) => unlisten()).catch(() => {}); };
+  }, [saved?.id, saved?.provider, saved?.baseUrl, saved?.name, autoDiscover]);
   return { result, busy, error, discover, invalidate };
 }
 
 export function ConnectionModelPicker({ connection, purpose, model, presets, onSelect, disabled }: {
-  connection: Connection;
+  connection: Connection | "openrouter";
   purpose: "speech" | "cleanup";
   model: string;
   presets: { id: string; label: string; note: string }[];
   onSelect: (id: string) => void;
   disabled: boolean;
 }) {
-  const discovery = useModelDiscovery(connection);
+  const saved = connection === "openrouter" ? null : connection;
+  const openRouter = !saved || saved.provider === "openrouter";
+  const discovery = useModelDiscovery(connection, openRouter);
   const [unknown, setUnknown] = useState(false);
   const [manual, setManual] = useState(model);
-  useEffect(() => { setUnknown(false); }, [connection.id, connection.provider, connection.baseUrl]);
+  const [query, setQuery] = useState("");
+  useEffect(() => { setUnknown(false); setQuery(""); }, [saved?.id, saved?.provider, saved?.baseUrl]);
   useEffect(() => setManual(model), [model]);
-  const models = discovery.result ? eligibleModels(discovery.result.models, purpose, unknown) : presets;
+  const available = discovery.result ? eligibleModels(discovery.result.models, purpose, unknown) : presets;
+  const search = query.trim().toLowerCase();
+  const models = openRouter ? available.filter((m) => `${m.label} ${m.id}`.toLowerCase().includes(search))
+    .sort((a, b) => a.label.localeCompare(b.label, "en", { sensitivity: "base" }) || a.id.localeCompare(b.id, "en")) : available;
   return <>
-    <Row label={purpose === "speech" ? "Speech model" : "Cleanup model"} hint={models.find((m) => m.id === model)?.note ?? "Choose a provider preset or discover models from this saved connection."}>
-      <select aria-label={`${purpose} connection model`} value={model} disabled={disabled} onChange={(e) => onSelect(e.target.value)}>
+    {openRouter && <Row label="Search OpenRouter models" hint="Filter by model name or ID. Searching and refreshing never change your selected model.">
+      <input type="text" className="credential-address" aria-label="Search OpenRouter models" value={query} placeholder="e.g. Claude, Gemini, Qwen" onChange={(e) => setQuery(e.target.value)} />
+    </Row>}
+    <Row label={purpose === "speech" ? "Speech model" : "Cleanup model"} hint={openRouter
+      ? `Selected ID: ${model || "none"}. ${available.find((m) => m.id === model)?.note ?? "Choose from the live catalog or enter a model ID below."}`
+      : available.find((m) => m.id === model)?.note ?? "Choose a provider preset or discover models from this saved connection."}>
+      <select className={openRouter ? "credential-address" : undefined} aria-label={openRouter ? "OpenRouter cleanup model" : `${purpose} connection model`} value={model} disabled={disabled} onChange={(e) => onSelect(e.target.value)}>
         {!model && <option value="">Choose a model</option>}
         {model && !models.some((m) => m.id === model) && <option value={model}>{model} (current selection)</option>}
-        {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+        {models.map((m) => <option key={m.id} value={m.id}>{openRouter && m.label !== m.id ? `${m.label} (${m.id})` : m.label}</option>)}
       </select>
     </Row>
-    <Row label="Model discovery" hint="Fetches a bounded catalog using this connection's key. A listed model is not proof of inference access, pricing or support for every request parameter.">
-      <button className="btn" disabled={discovery.busy || disabled} onClick={() => void discovery.discover()}>{discovery.busy ? "Discovering..." : "Discover models"}</button>
+    <Row label={openRouter ? "OpenRouter model catalog" : "Model discovery"} hint={`${openRouter ? "Loads automatically when you open this selector. " : ""}${saved ? "Fetches a bounded catalog using this connection's key." : "Fetches OpenRouter's public catalog; no API key is needed to browse."} No inference request is made. A listed model is not proof of inference access, pricing or support for every request parameter.`}>
+      <button className="btn" disabled={discovery.busy || disabled} onClick={() => void discovery.discover()}>{discovery.busy ? "Discovering..." : openRouter ? "Refresh models" : "Discover models"}</button>
     </Row>
+    {openRouter && !discovery.result && <Row label={discovery.busy ? "Loading OpenRouter models..." : "Live catalog not loaded"} hint="Presets and your current selection remain available. If loading fails, use Refresh models to retry or enter a model ID below." />}
+    {openRouter && discovery.result && <Row label={`${models.length} matching ${purpose} models`} hint={!models.length ? "No models match this search and capability filter. Clear the search, show unclassified models if offered, or enter a model ID below." : undefined} />}
     {discovery.result && <Row label={`${discovery.result.models.length} models returned${discovery.result.truncated ? " (limited)" : ""}`} hint={discovery.result.notice} />}
     {discovery.result?.models.some((m) => m.capabilities.length === 0) && <Row label="Show unclassified models" hint="The endpoint did not provide enough compatible capability information. These may not support this operation or Amber's request parameters; select only a model you know is compatible.">
       <Switch on={unknown} onChange={setUnknown} />

@@ -84,6 +84,15 @@ pub struct Attempt {
 #[serde(rename_all = "camelCase")]
 pub enum CleanupStatus { NotRun, Disabled, Empty, Success, Skipped, Error }
 
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Normalized {
+    pub recognition_ms_per10s: Option<f64>,
+    pub cleanup_ms_per100_chars: Option<f64>,
+    /// Cleaned recognized input, before rules or instruction handling; not the model prompt.
+    pub cleanup_input_chars: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Result {
@@ -111,6 +120,9 @@ pub struct Result {
     pub raw: String,
     pub text: String,
     pub error: Option<String>,
+    /// Recomputed for UI snapshots, never trusted from an archive.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub normalized: Option<Normalized>,
     /// A live-session capability, never reconstructed from persisted recording IDs.
     #[serde(skip)]
     replay_id: Option<u64>,
@@ -123,7 +135,19 @@ impl Result {
             interrupted: false, audio_ms: 0, prepared_audio_ms: 0, recognition_ms: None, cleanup_ms: None,
             attempts: Vec::new(), actual_engine: None, cleanup_engine: None, fallback: false,
             cleanup_status: CleanupStatus::NotRun, cleanup_error: None, remote_audio: false, remote_text: false,
-            raw: String::new(), text: String::new(), error: None, replay_id: None }
+            raw: String::new(), text: String::new(), error: None, normalized: None, replay_id: None }
+    }
+
+    fn normalized(&self) -> Normalized {
+        let cleanup_input_chars = crate::text::clean(&self.raw).chars().count();
+        // Preserve whole-stage wall time, including model setup and retries.
+        let recognition_ms_per10s = self.recognition_ms.filter(|_| self.actual_engine.is_some()
+            && self.error.is_none() && self.prepared_audio_ms > 0)
+            .map(|ms| ms as f64 * 10_000.0 / self.prepared_audio_ms as f64);
+        let cleanup_ms_per100_chars = self.cleanup_ms.filter(|_| self.cleanup_status == CleanupStatus::Success
+            && self.cleanup_engine.is_some() && self.cleanup_error.is_none() && self.error.is_none() && cleanup_input_chars > 0)
+            .map(|ms| ms as f64 * 100.0 / cleanup_input_chars as f64);
+        Normalized { recognition_ms_per10s, cleanup_ms_per100_chars, cleanup_input_chars }
     }
 
     pub fn attempted(&mut self, engine: Engine, ms: u64, error: Option<String>) {
@@ -217,7 +241,7 @@ impl Tables {
     fn to_bytes(&mut self) -> std::result::Result<Vec<u8>, String> {
         let mut disk = self.clone();
         for (live, stored) in self.tables.iter_mut().zip(&mut disk.tables) {
-            for row in &mut stored.results { row.can_replay = false; }
+            for row in &mut stored.results { row.can_replay = false; row.normalized = None; }
             live.fingerprint = Sha256::digest(bounded_json(stored)?).into();
         }
         bounded_json(&disk)
@@ -234,6 +258,13 @@ pub struct TableTransaction {
 }
 
 impl TableTransaction {
+    pub fn restore_missing(self) -> std::result::Result<Self, String> {
+        if self.tables.last_id > 0 || !self.tables.tables.is_empty() {
+            return Err("Saved comparison archive is missing; current and saved comparisons were kept in memory. Restore the archive at the displayed storage path, then reload before saving or deleting tables".into());
+        }
+        self.restore(Tables::default())
+    }
+
     pub fn persist(mut self, write: impl FnOnce(&[u8]) -> std::result::Result<(), String>) -> std::result::Result<Self, String> {
         write(&self.tables.to_bytes()?)?;
         Ok(self)
@@ -310,6 +341,7 @@ pub struct Session {
     pub saved_tables: Vec<Table>,
     pub table_busy: bool,
     pub table_storage_error: Option<String>,
+    pub table_storage_path: Option<String>,
     pub audio_bytes: usize,
     pub recording_count: usize,
     #[serde(skip)]
@@ -325,10 +357,16 @@ pub struct Session {
 impl Session {
     /// UI snapshots do not retain even shared audio buffers.
     pub fn snapshot(&self) -> Self {
-        Self { revision: self.revision, phase: self.phase, active: self.active.clone(), results: self.results.clone(),
+        let mut snapshot = Self { revision: self.revision, phase: self.phase, active: self.active.clone(), results: self.results.clone(),
             saved_tables: self.saved_tables.clone(), table_busy: self.table_busy, table_storage_error: self.table_storage_error.clone(),
+            table_storage_path: self.table_storage_path.clone(),
             audio_bytes: self.audio_bytes, recording_count: self.recording_count, next_test_id: self.next_test_id,
-            last_table_id: self.last_table_id, tables_loaded: self.tables_loaded, recordings: VecDeque::new() }
+            last_table_id: self.last_table_id, tables_loaded: self.tables_loaded, recordings: VecDeque::new() };
+        for row in snapshot.active.iter_mut().chain(&mut snapshot.results)
+            .chain(snapshot.saved_tables.iter_mut().flat_map(|table| &mut table.results)) {
+            row.normalized = Some(row.normalized());
+        }
+        snapshot
     }
 
     pub fn ensure_idle(&self) -> std::result::Result<(), String> {
@@ -471,6 +509,109 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_archive_is_only_empty_without_known_saved_history() {
+        let mut session = Session::default();
+        session.table_storage_path = Some("/mock/testing-tables.bin".into());
+        let transaction = session.prepare_tables(TableChange::Reload).unwrap();
+        session.finish_tables(transaction.restore_missing()).unwrap();
+        assert_eq!(serde_json::to_value(session.snapshot()).unwrap()["tableStoragePath"], "/mock/testing-tables.bin");
+        // Explicit deletion leaves a valid empty archive with a nonzero last ID.
+        let transaction = session.prepare_tables(TableChange::Reload).unwrap();
+        session.finish_tables(transaction.restore(Tables { last_id: 1, ..Tables::default() })).unwrap();
+        assert!(session.saved_tables.is_empty());
+        let transaction = session.prepare_tables(TableChange::Reload).unwrap();
+        assert!(session.finish_tables(transaction.restore_missing()).is_err());
+        assert_eq!(session.last_table_id, 1);
+        assert!(session.table_storage_error.is_some());
+        let transaction = session.prepare_tables(TableChange::Reload).unwrap();
+        session.finish_tables(transaction.restore(Tables { last_id: 1, ..Tables::default() })).unwrap();
+        assert!(session.table_storage_error.is_none());
+    }
+
+    fn measured() -> Result {
+        let mut row = Result::new(1, 0, &Settings::default());
+        row.audio_ms = 20_000;
+        row.prepared_audio_ms = 5_000;
+        row.recognition_ms = Some(750);
+        row.actual_engine = Some(Engine::local("cpu", "speech"));
+        row.cleanup_ms = Some(250);
+        row.cleanup_engine = Some(Engine::local("cpu", "cleanup"));
+        row.cleanup_status = CleanupStatus::Success;
+        row.raw = " [Music]  \u{e4} \u{1f600} e\u{301} (laughing) ".into();
+        row.text = "A much longer final output must not affect the denominator.".into();
+        row
+    }
+
+    #[test]
+    fn normalized_uses_prepared_audio_and_cleaned_unicode_input() {
+        let mut row = measured();
+        assert_eq!(crate::text::clean(&row.raw), "\u{e4} \u{1f600} e\u{301}");
+        assert_eq!(row.normalized(), Normalized { recognition_ms_per10s: Some(1500.0),
+            cleanup_ms_per100_chars: Some(25000.0 / 6.0), cleanup_input_chars: 6 });
+        row.raw = "uh hello period".into();
+        assert_eq!(row.normalized().cleanup_input_chars, 15, "count before rule transformations");
+        row.recognition_ms = Some(0);
+        row.cleanup_ms = Some(0);
+        assert_eq!(row.normalized().recognition_ms_per10s, Some(0.0));
+        assert_eq!(row.normalized().cleanup_ms_per100_chars, Some(0.0));
+    }
+
+    #[test]
+    fn normalized_requires_successful_measured_stages_and_nonzero_denominators() {
+        for status in [CleanupStatus::NotRun, CleanupStatus::Disabled, CleanupStatus::Empty,
+            CleanupStatus::Skipped, CleanupStatus::Error] {
+            let mut row = measured();
+            row.cleanup_status = status;
+            assert_eq!(row.normalized().cleanup_ms_per100_chars, None);
+            assert_eq!(row.cleanup_ms, Some(250));
+        }
+        for case in 0..8 {
+            let mut row = measured();
+            match case {
+                0 => row.recognition_ms = None,
+                1 => row.actual_engine = None,
+                2 => row.prepared_audio_ms = 0,
+                3 => row.error = Some("Failed".into()),
+                4 => row.cleanup_ms = None,
+                5 => row.cleanup_engine = None,
+                6 => row.cleanup_error = Some("Failed".into()),
+                _ => row.raw = "[BLANK_AUDIO]".into(),
+            }
+            if case <= 3 { assert_eq!(row.normalized().recognition_ms_per10s, None); }
+            if case >= 3 { assert_eq!(row.normalized().cleanup_ms_per100_chars, None); }
+        }
+    }
+
+    #[test]
+    fn snapshots_enrich_old_archives_current_and_active_and_ignore_persisted_rates() {
+        let mut session = loaded();
+        session.results.push(measured());
+        let bytes = save(&mut session, "Old archive");
+        let mut archive: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(archive["version"], 1);
+        assert!(archive["tables"][0]["results"][0].get("normalized").is_none());
+        let mut restarted = loaded();
+        reload(&mut restarted, Some(&bytes));
+        let expected = serde_json::json!({"recognitionMsPer10s": 1500.0,
+            "cleanupMsPer100Chars": 25000.0 / 6.0, "cleanupInputChars": 6});
+        assert_eq!(serde_json::to_value(restarted.snapshot()).unwrap()["savedTables"][0]["results"][0]["normalized"], expected);
+        archive["tables"][0]["results"][0]["normalized"] = serde_json::json!({"untrusted": true});
+        reload(&mut restarted, Some(&serde_json::to_vec(&archive).unwrap()));
+        restarted.results.push(measured());
+        restarted.active = Some(measured());
+        let mut snapshot = restarted.snapshot();
+        snapshot.results[0].normalized.as_mut().unwrap().cleanup_input_chars = 999;
+        let json = serde_json::to_value(snapshot.snapshot()).unwrap();
+        assert_eq!(json["active"]["normalized"], expected);
+        assert_eq!(json["results"][0]["normalized"], expected);
+        assert_eq!(json["savedTables"][0]["results"][0]["normalized"], expected);
+        assert_eq!(json["results"][0]["recognitionMs"], 750);
+        assert_eq!(json["results"][0]["cleanupMs"], 250);
+        assert!(restarted.results[0].normalized.is_none());
+        assert!(restarted.saved_tables[0].results[0].normalized.is_none());
+    }
 
     #[test]
     fn snapshots_and_actual_fallback_are_not_current_settings() {

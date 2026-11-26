@@ -1050,6 +1050,7 @@ mod tests {
             (Provider { base_url: "", ..crate::providers::ELEVENLABS }, "[]", "xi-api-key: test-key"),
             (Provider { base_url: "", ..crate::providers::ANTHROPIC }, r#"{"data":[]}"#, "x-api-key: test-key"),
             (Provider { base_url: "", ..crate::providers::GEMINI }, r#"{"data":[]}"#, "authorization: bearer test-key"),
+            (Provider { base_url: "", ..crate::providers::CEREBRAS }, r#"{"data":[]}"#, "authorization: bearer test-key"),
             (Provider { base_url: "", ..crate::providers::OPENROUTER }, r#"{"data":{"label":"test"}}"#, "authorization: bearer test-key"),
         ] {
             let (url, rx) = serve(vec![json(200, response)]);

@@ -127,6 +127,19 @@ pub const OPENROUTER: Provider = Provider {
     speech_api: None, cleanup_api: Some(CleanupApi::OpenAi),
 };
 
+// https://inference-docs.cerebras.ai/models/overview
+// https://inference-docs.cerebras.ai/api-reference/chat-completions
+pub const CEREBRAS: Provider = Provider {
+    id: "cerebras", name: "Cerebras", base_url: "https://api.cerebras.ai/v1",
+    models: &[],
+    chat_models: &[
+        ChatModel { id: "qwen-3.8-27b", label: "Qwen 3.8 27B", note: "recommended for cleanup; reasoning off", extra: Some(r#"{"reasoning_effort":"none","reasoning_format":"parsed"}"#) },
+        ChatModel { id: "gpt-oss-120b", label: "GPT OSS 120B", note: "low reasoning; reasoning tokens share the output budget", extra: Some(r#"{"reasoning_effort":"low","reasoning_format":"parsed"}"#) },
+    ],
+    key_url: "https://cloud.cerebras.ai", needs_key: true,
+    speech_api: None, cleanup_api: Some(CleanupApi::OpenAi),
+};
+
 // https://ai.google.dev/gemini-api/docs/openai
 pub const GEMINI: Provider = Provider {
     id: "gemini", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -216,9 +229,9 @@ pub const CUSTOM: Provider = Provider {
     cleanup_api: Some(CleanupApi::OpenAi),
 };
 
-pub const ALL: [&Provider; 12] = [
+pub const ALL: [&Provider; 13] = [
     &GROQ, &OPENAI, &TINFOIL, &MISTRAL, &DEEPGRAM, &ELEVENLABS,
-    &OPENROUTER, &GEMINI, &DEEPSEEK, &ANTHROPIC, &OLLAMA, &CUSTOM,
+    &OPENROUTER, &CEREBRAS, &GEMINI, &DEEPSEEK, &ANTHROPIC, &OLLAMA, &CUSTOM,
 ];
 
 pub fn by_id(id: &str) -> Option<&'static Provider> {
@@ -397,6 +410,26 @@ mod tests {
     fn effective_url() {
         assert_eq!(effective_base_url(&GROQ, "https://evil.example"), GROQ.base_url);
         assert_eq!(effective_base_url(&CUSTOM, " http://nas:8000/v1/ "), "http://nas:8000/v1");
+    }
+
+    #[test]
+    fn cerebras_is_cleanup_only_and_preserves_model_selections() {
+        let provider = by_id("cerebras").unwrap();
+        assert!(provider.needs_key && provider.supports_cleanup());
+        assert!(!provider.supports_speech() && provider.models.is_empty());
+        assert_eq!(provider.cleanup_api, Some(CleanupApi::OpenAi));
+        assert_eq!(effective_base_url(provider, "https://other.example"), "https://api.cerebras.ai/v1");
+        assert_eq!(provider.key_url, "https://cloud.cerebras.ai");
+        assert_eq!(provider.chat_models[0].id, "qwen-3.8-27b");
+        for model in ["", "gpt-oss-120b", "organization-endpoint"] {
+            let mut settings = crate::settings::Settings::default();
+            settings.cleanup.provider = provider.id.into();
+            settings.cleanup.model = model.into();
+            let restored: crate::settings::Settings = serde_json::from_slice(&serde_json::to_vec(&settings.sanitized()).unwrap()).unwrap();
+            assert_eq!(restored.cleanup.provider, provider.id);
+            assert_eq!(restored.cleanup.model, if model.is_empty() { "qwen-3.8-27b" } else { model });
+            assert_eq!(restored.server.provider, crate::settings::Settings::default().server.provider);
+        }
     }
 
     #[test]

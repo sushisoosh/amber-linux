@@ -173,7 +173,7 @@ function ServerModel(p: PageProps) {
           />
         </Row>
       )}
-      {connection ? <ConnectionModelPicker key={`${connection.id}:${connection.provider}:${connection.baseUrl}`} connection={connection} purpose="cleanup" model={c.model}
+      {connection || provider.id === "openrouter" ? <ConnectionModelPicker key={connection ? `${connection.id}:${connection.provider}:${connection.baseUrl}` : "openrouter"} connection={connection ?? "openrouter"} purpose="cleanup" model={c.model}
         presets={provider.models} disabled={p.settingsSaving} onSelect={(id) => void save((x) => { x.cleanup.model = id; })} /> : <Row label="Chat model" hint={provider.models.find((m) => m.id === c.model)?.note}>
         {provider.models.length > 0 ? (
           <select aria-label="Cleanup model" value={c.model} onChange={(e) => save((x) => (x.cleanup.model = e.target.value))}>

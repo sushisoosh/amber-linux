@@ -207,12 +207,18 @@ pub struct Discovery {
     pub notice: String,
 }
 
-/// Exactly one bounded GET, only on explicit caller action. Never invokes inference,
+/// Exactly one bounded catalog GET. Never invokes inference,
 /// follows pagination/redirects, or probes an alternative origin when a catalog fails.
 pub fn discover(connection: &Connection, key: &str) -> Result<Discovery, SttError> {
     let c = connection.normalized().map_err(configuration_error)?;
     let provider = providers::by_id(&c.provider).ok_or_else(|| configuration_error("Unknown adapter."))?;
     discover_at(provider, &c.base_url, key)
+}
+
+/// The provider-default picker reads the public catalog without credentials or a
+/// saved connection. Its destination cannot be overridden by the frontend.
+pub fn discover_openrouter() -> Result<Discovery, SttError> {
+    discover_at(&providers::OPENROUTER, providers::OPENROUTER.base_url, "")
 }
 
 fn configuration_error(message: impl Into<String>) -> SttError {
@@ -253,7 +259,9 @@ fn parse_catalog(provider: &Provider, root: &Value) -> Result<Discovery, SttErro
     let mut result = Discovery {
         models: Vec::new(),
         truncated: root.get("has_more").and_then(Value::as_bool) == Some(true)
-            || root.get("nextPageToken").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+            || root.get("nextPageToken").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            || (provider.id == "openrouter" && (root.pointer("/links/next").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                || root.get("total_count").and_then(Value::as_u64).is_some_and(|total| total > entries.len() as u64))),
         notice: "Catalog GET only: reachability is not proof of key validity, model access, or inference compatibility. Unclassified models require an explicit manual choice; model-specific parameters may be needed.".into(),
     };
     if provider.id == "elevenlabs" {
@@ -401,6 +409,28 @@ mod tests {
     }
 
     #[test]
+    fn cerebras_saved_connection_is_fixed_address_and_cleanup_only() {
+        let c = connection("conn_cerebras", "cerebras", "");
+        assert_eq!(c.normalized().unwrap().base_url, "https://api.cerebras.ai/v1");
+        assert!(connection("conn_cerebras", "cerebras", "https://elsewhere.example/v1").normalized().is_err());
+        let mut s = Settings::default();
+        s.connections.push(c);
+        s.cleanup.connection_id = Some("conn_cerebras".into());
+        s.cleanup.model = "future-cerebras-model".into();
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&s.sanitized()).unwrap()).unwrap();
+        let resolved = resolve_cleanup(&restored).unwrap();
+        assert_eq!(resolved.provider.id, "cerebras");
+        assert_eq!(resolved.base_url, "https://api.cerebras.ai/v1");
+        assert_eq!(resolved.connection.unwrap().id, "conn_cerebras");
+        assert_eq!(restored.cleanup.model, "future-cerebras-model");
+        assert!(resolved.cleaner("test-key", &restored.cleanup.model).is_ok());
+        let mut speech = restored;
+        speech.server.connection_id = Some("conn_cerebras".into());
+        assert!(resolve_speech(&speech).is_err());
+        assert!(validate_settings(&speech).is_err());
+    }
+
+    #[test]
     fn saved_custom_cleanup_and_discovery_share_the_exact_api_base() {
         let (base, rx) = serve(vec![
             (200, "application/json", br#"{"data":[]}"#.to_vec()),
@@ -426,6 +456,12 @@ mod tests {
         assert_eq!(result.models[0].capabilities, [Capability::Speech]);
         assert_eq!(result.models[1].capabilities, [Capability::Cleanup]);
         assert!(result.models[2..].iter().all(|m| m.capabilities.is_empty()));
+        let result = parse_catalog(&providers::CEREBRAS, &json!({"data":[
+            {"id":"qwen-3.8-27b"}, {"id":"gpt-oss-120b"}, {"id":"future-cerebras-model"}
+        ]})).unwrap();
+        assert_eq!(result.models.len(), 3);
+        assert!(result.models[..2].iter().all(|m| m.capabilities == [Capability::Cleanup]));
+        assert!(result.models[2].capabilities.is_empty());
     }
 
     #[test]
@@ -472,6 +508,7 @@ mod tests {
     fn discovery_uses_one_get_with_native_auth_and_catalog_paths() {
         for (provider, suffix, path, auth, body) in [
             (&providers::CUSTOM, "/v1", "/v1/models", "authorization: bearer test-key", json!({"data":[]})),
+            (&providers::CEREBRAS, "/v1", "/v1/models", "authorization: bearer test-key", json!({"data":[]})),
             (&providers::ANTHROPIC, "/v1", "/v1/models", "x-api-key: test-key", json!({"data":[{"id":"claude-new"}],"has_more":true})),
             (&providers::DEEPGRAM, "/v1", "/v1/models", "authorization: token test-key", json!({"stt":[]})),
             (&providers::ELEVENLABS, "/v1", "/v1/models", "xi-api-key: test-key", json!([])),
@@ -489,6 +526,71 @@ mod tests {
             assert!(!req.head.contains("?"));
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn openrouter_public_discovery_needs_no_key_or_saved_connection_and_preserves_model_ids() {
+        let id = "vendor/new-chat-model:free";
+        let body = json!({"data":[{"id":id,"name":"Vendor: New Chat Model",
+            "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+            "supported_parameters":["temperature","max_tokens"]}],"total_count":1,"links":{"next":null}});
+        let (base, rx) = serve(vec![(200, "application/json", serde_json::to_vec(&body).unwrap())]);
+        let result = discover_at(&providers::OPENROUTER, &format!("{base}/api/v1"), "").unwrap();
+        let request = rx.recv().unwrap();
+        assert!(request.head.starts_with("GET /api/v1/models HTTP/1.1\r\n"));
+        assert!(!request.head.to_lowercase().contains("authorization:"));
+        assert!(request.body.is_empty() && rx.try_recv().is_err());
+        assert_eq!(result.models[0].id, id);
+        assert_eq!(result.models[0].label, "Vendor: New Chat Model");
+        assert_eq!(result.models[0].capabilities, [Capability::Cleanup]);
+        assert!(!result.truncated);
+        let mut settings = Settings::default();
+        settings.cleanup.provider = "openrouter".into();
+        settings.cleanup.model = result.models[0].id.clone();
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings.sanitized()).unwrap()).unwrap();
+        assert!(restored.connections.is_empty() && restored.cleanup.connection_id.is_none());
+        assert_eq!(restored.cleanup.model, id);
+        assert_eq!(resolve_cleanup(&restored).unwrap().provider.id, "openrouter");
+    }
+
+    #[test]
+    fn openrouter_uncertain_parameters_and_modalities_stay_unclassified() {
+        let mut data = vec![json!({"id":"vendor/chat", "architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+            "supported_parameters":["temperature","max_tokens"]})];
+        for (id, inputs, outputs, parameters) in [
+            ("vendor/no-temperature", vec!["text"], vec!["text"], vec!["max_tokens"]),
+            ("vendor/no-max-tokens", vec!["text"], vec!["text"], vec!["temperature"]),
+            ("vendor/image", vec!["text"], vec!["image"], vec!["temperature", "max_tokens"]),
+            ("vendor/no-text-input", vec!["image"], vec!["text"], vec!["temperature", "max_tokens"]),
+        ] {
+            data.push(json!({"id":id, "architecture":{"input_modalities":inputs,"output_modalities":outputs}, "supported_parameters":parameters}));
+        }
+        let result = parse_catalog(&providers::OPENROUTER, &json!({"data":data})).unwrap();
+        assert_eq!(result.models[0].capabilities, [Capability::Cleanup]);
+        assert!(result.models[1..].iter().all(|model| model.capabilities.is_empty()));
+    }
+
+    #[test]
+    fn openrouter_reports_partial_catalogs_without_following_pagination() {
+        for pagination in [json!({"links":{"next":"https://elsewhere.example/next"}}), json!({"total_count":2})] {
+            let mut body = pagination;
+            body["data"] = json!([{"id":"vendor/chat"}]);
+            let (base, rx) = serve(vec![(200, "application/json", serde_json::to_vec(&body).unwrap())]);
+            let result = discover_at(&providers::OPENROUTER, &base, "").unwrap();
+            assert!(result.truncated);
+            assert_eq!(result.models.len(), 1);
+            assert!(rx.recv().unwrap().head.starts_with("GET /models "));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "reads OpenRouter's public catalog over the network; no key or inference request"]
+    fn live_openrouter_public_catalog() {
+        let result = discover_openrouter().unwrap();
+        let cleanup = result.models.iter().filter(|model| model.capabilities.contains(&Capability::Cleanup)).count();
+        assert!(cleanup > providers::OPENROUTER.chat_models.len());
+        println!("OpenRouter public catalog: {} models, {cleanup} classified for cleanup, truncated={}", result.models.len(), result.truncated);
     }
 
     #[test]

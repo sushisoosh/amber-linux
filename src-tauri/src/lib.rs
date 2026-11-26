@@ -222,6 +222,7 @@ pub fn run() {
             connections::set_connection_key,
             connections::test_connection,
             connections::discover_connection_models,
+            connections::discover_openrouter_models,
             imports::browse_local_model,
             imports::import_local_model,
             imports::cancel_model_import,

@@ -101,6 +101,54 @@ test("compression flags reflect actual uploads, with unknown stages kept distinc
   assert.match(notStarted, /Compressed upload prepared: Not applicable \/ not run/);
 });
 
+test("comparison shows normalized speech and cleanup beside unchanged raw milliseconds", () => {
+  const successful: TestResult = { ...result, cleanupStatus: "success", cleanupError: null,
+    raw: "\u{1f98a}".repeat(200), text: "Short output",
+    normalized: { recognitionMsPer10s: 3856.25, cleanupMsPer100Chars: 283.5, cleanupInputChars: 200 } };
+  const html = renderToStaticMarkup(<ComparisonTable id="normalized" title="Normalized" results={[successful]} {...controls} />);
+  assert.match(html, /Recognize<span>ms<\/span>/);
+  assert.match(html, /Recognize<span>ms \/ 10 s audio<\/span>/);
+  assert.match(html, /Cleanup<span>ms<\/span>/);
+  assert.match(html, /Cleanup<span>ms \/ 100 chars<\/span>/);
+  assert.match(html, /title="1.23 s \(1234 ms\)"/);
+  assert.match(html, /title="0.57 s \(567 ms\)"/);
+  assert.match(html, /title="1.80 s \(1801 ms\)"/);
+  assert.match(html, /title="Recognition wall time scaled from 3200 ms of prepared audio to 10 seconds">3,856\.3<\/td>/);
+  assert.match(html, /title="Cleanup wall time scaled from 200 recognized input characters to 100 characters">283\.5<\/td>/);
+  assert.match(html, /scaled measurements, not predictions/);
+  assert.match(html, /colSpan="13"/);
+  const details = renderToStaticMarkup(<TestResultDetails result={successful} {...controls} />);
+  assert.match(details, /Recognition \(ms \/ 10 s audio\): <strong>3,856\.3<\/strong>/);
+  assert.match(details, /Cleanup \(ms \/ 100 chars\): <strong>283\.5<\/strong>/);
+  assert.match(details, /Cleanup input: <strong>200<\/strong> characters/);
+  assert.match(details, /before cleanup rules/);
+});
+
+test("normalized timing distinguishes unavailable rates, measured zero and very small rates", () => {
+  for (const normalized of [undefined, null, { recognitionMsPer10s: null, cleanupMsPer100Chars: null, cleanupInputChars: 0 }]) {
+    const html = renderToStaticMarkup(<ComparisonTable id="missing-rates" title="Missing rates" results={[{ ...result, normalized }]} {...controls} />);
+    assert.equal((html.match(/class="comparison-na">N\/A</g) ?? []).length, 2);
+    assert.match(html, /title="0.57 s \(567 ms\)"/);
+    assert.doesNotMatch(html, /NaN|Infinity/);
+  }
+  for (const cleanupStatus of ["notRun", "disabled", "empty", "skipped", "error"] as const) {
+    const unavailable = { ...result, cleanupStatus, normalized: { recognitionMsPer10s: 3856.25, cleanupMsPer100Chars: null, cleanupInputChars: 12 } };
+    const html = renderToStaticMarkup(<ComparisonTable id="skipped-rate" title="Skipped" results={[unavailable]} {...controls} />);
+    assert.match(html, /Normalized timing unavailable: stage failed\/skipped or input data is missing or empty/);
+    assert.match(html, /title="0.57 s \(567 ms\)"/);
+  }
+  const zero = { ...result, recognitionMs: 0, cleanupMs: 0, cleanupStatus: "success" as const, cleanupError: null,
+    normalized: { recognitionMsPer10s: 0, cleanupMsPer100Chars: 0, cleanupInputChars: 12 } };
+  const html = renderToStaticMarkup(<ComparisonTable id="zero-rates" title="Zero rates" results={[zero]} {...controls} />);
+  assert.match(html, /to 10 seconds">0<\/td>/);
+  assert.match(html, /to 100 characters">0<\/td>/);
+  assert.doesNotMatch(html, /class="comparison-na">N\/A</);
+  const tiny = renderToStaticMarkup(<ComparisonTable id="tiny" title="Tiny" results={[{ ...zero,
+    normalized: { recognitionMsPer10s: 0.04, cleanupMsPer100Chars: 0.01, cleanupInputChars: 10000 } }]} {...controls} />);
+  assert.match(tiny, /to 10 seconds">&lt;0\.1<\/td>/);
+  assert.match(tiny, /to 100 characters">&lt;0\.1<\/td>/);
+});
+
 function pageProps(phase: Phase, platform: Overview["platform"]): PageProps {
   const unexpected = () => assert.fail("SSR must not perform an application action");
   const s: Settings = {
@@ -157,6 +205,8 @@ test("current and saved comparisons are separate tables with explicit durable st
   t.mock.method(React, "useState", ((initial: unknown) => original(calls++ === 0 ? snapshot : initial)) as typeof React.useState);
   const html = renderToStaticMarkup(<TestingPage {...pageProps("idle", "linux")} />);
   assert.equal((html.match(/<table class="comparison-table"/g) ?? []).length, 2);
+  assert.equal((html.match(/ms \/ 10 s audio/g) ?? []).length, 2);
+  assert.equal((html.match(/ms \/ 100 chars/g) ?? []).length, 2);
   assert.match(html, />Save table &amp; start new</);
   assert.match(html, />Clear table</);
   assert.match(html, /Saved: CPU &lt;baseline&gt;/);
@@ -177,5 +227,40 @@ test("table mutations wait for the active run and storage failures do not hide c
   assert.match(html, /disabled=""[^>]*>Clear table/);
   assert.match(html, /role="alert"[^>]*>Wallet locked/);
   assert.match(html, /Rule text/);
-  assert.doesNotMatch(html, /No saved tables yet/);
+  assert.doesNotMatch(html, /No saved tables loaded/);
+});
+
+test("saved-table diagnostics distinguish empty storage, loading and failures without hiding retained tables", (t) => {
+  const original = React.useState;
+  let calls = 0;
+  const snapshot: TestingState = { revision: 1, phase: "idle", active: null, results: [result], audioBytes: 0, recordingCount: 0,
+    savedTables: [], tableBusy: false, tableStorageError: null, tableStoragePath: "/private/<user>/testing-tables.bin" };
+  t.mock.method(React, "useState", ((initial: unknown) => original(calls++ === 0 ? snapshot : initial)) as typeof React.useState);
+  const renderPage = () => { calls = 0; return renderToStaticMarkup(<TestingPage {...pageProps("idle", "linux")} />); };
+  let html = renderPage();
+  assert.match(html, /Saved tables are not automatically pruned/);
+  assert.match(html, /no expiry and survive restarts/);
+  assert.match(html, /new saves are blocked rather than replacing older tables/);
+  assert.match(html, /Saved-table storage file/);
+  assert.match(html, /\/private\/&lt;user&gt;\/testing-tables.bin/);
+  assert.match(html, /No saved tables loaded/);
+  assert.match(html, /Unsaved results beyond the newest 20 are removed/);
+  snapshot.tableBusy = true;
+  html = renderPage();
+  assert.match(html, /Loading saved tables/);
+  assert.doesNotMatch(html, /No saved tables loaded/);
+  snapshot.tableBusy = false;
+  snapshot.tableStorageError = "The saved comparison file is missing. Loaded tables have been kept; restore the file and reload.";
+  snapshot.savedTables = [{ id: 1, name: "Retained comparison", savedAt: 1, results: [{ ...result, canReplay: false }] }];
+  html = renderPage();
+  assert.match(html, /role="alert"[^>]*>The saved comparison file is missing/);
+  assert.match(html, /Retained comparison/);
+  assert.match(html, /disabled=""[^>]*>Save table &amp; start new/);
+  assert.match(html, /disabled=""[^>]*>Delete saved table/);
+  assert.match(html, /<button class="btn">Reload saved tables<\/button>/);
+  assert.doesNotMatch(html, /No saved tables loaded/);
+  snapshot.tableStorageError = null;
+  html = renderPage();
+  assert.doesNotMatch(html, /disabled=""[^>]*>Delete saved table/);
+  assert.match(html, /Retained comparison/);
 });

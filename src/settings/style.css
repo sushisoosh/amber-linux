@@ -784,6 +784,10 @@ textarea:focus-visible {
   user-select: text;
 }
 
+.testing-page .comparison-table {
+  min-width: 1400px;
+}
+
 .comparison-table th,
 .comparison-table td {
   padding: 12px 10px;
@@ -840,6 +844,25 @@ textarea:focus-visible {
 
 .history-estimates {
   min-width: 900px;
+}
+
+.history-estimates .estimate-sort {
+  display: block;
+  width: 100%;
+  text-align: inherit;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.history-estimates .estimate-sort:hover {
+  color: var(--primary);
+}
+
+.history-estimates .estimate-sort svg {
+  margin-left: 4px;
+  vertical-align: middle;
+  fill: var(--primary);
 }
 
 .history-estimates-error {

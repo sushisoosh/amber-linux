@@ -733,7 +733,8 @@ mod tests {
     fn added_compatible_cleanup_providers_use_exact_paths_and_model_options() {
         use crate::providers::*;
         for (provider, path) in [(&OPENROUTER, "/api/v1/chat/completions"), (&GEMINI, "/v1beta/openai/chat/completions"),
-            (&MISTRAL, "/openai/v1/chat/completions"), (&DEEPSEEK, "/chat/completions"), (&OLLAMA, "/v1/chat/completions")] {
+            (&MISTRAL, "/openai/v1/chat/completions"), (&DEEPSEEK, "/chat/completions"), (&OLLAMA, "/v1/chat/completions"),
+            (&CEREBRAS, "/v1/chat/completions")] {
             let model = provider.chat_models.first().unwrap();
             let cleaner = ChatCleaner::for_provider(provider, "https://ignored.invalid", "test-key", model.id).unwrap();
             assert_eq!(cleaner.url, format!("{}{path}", reqwest::Url::parse(provider.base_url).unwrap().origin().ascii_serialization()));
@@ -759,6 +760,31 @@ mod tests {
         assert_eq!(cleaner.extra.unwrap()["provider"]["allow_fallbacks"], false);
         for provider in ALL.iter().filter(|p| !p.supports_cleanup()) {
             assert!(ChatCleaner::for_provider(provider, "", "key", "model").is_err());
+        }
+    }
+
+    #[test]
+    fn cerebras_models_send_curated_options_and_read_content_not_reasoning() {
+        let provider = &crate::providers::CEREBRAS;
+        assert_eq!(provider.chat_models.len(), 2);
+        assert_eq!(provider.chat_models[0].id, "qwen-3.8-27b");
+        for (model, effort) in [("qwen-3.8-27b", "none"), ("gpt-oss-120b", "low")] {
+            let response = json!({"choices": [{"message": {"role": "assistant", "content": "Hello world.",
+                "reasoning": "This is not the dictation."}, "finish_reason": "stop"}]});
+            let (url, rx) = serve(vec![(200, "application/json", response.to_string().into_bytes())]);
+            let cleaner = provider_at(provider, &url, model);
+            assert_eq!(cleaner.clean("hello world", &Ask::default()).unwrap(), "Hello world.");
+            let req = rx.recv().unwrap();
+            assert!(req.head.starts_with("POST /v1/chat/completions "));
+            assert!(req.head.to_lowercase().contains("authorization: bearer test-key\r\n"));
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["model"], model);
+            assert_eq!(body["temperature"], 0);
+            assert_eq!(body["reasoning_effort"], effort);
+            assert_eq!(body["reasoning_format"], "parsed");
+            assert!((1..4096).contains(&body["max_tokens"].as_u64().unwrap()));
+            assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["content"], "<dictation>\nhello world\n</dictation>");
+            assert!(rx.try_recv().is_err(), "one fixture request per model, no retry");
         }
     }
 

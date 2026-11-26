@@ -28,25 +28,50 @@ function estimateBasis(source: EstimateSource, samples: number) {
   }
 }
 
-export function HistoryEstimateTable({ comparison }: { comparison: HistoryComparisons }) {
-  const rows = [...comparison.rows].sort((a, b) => a.totalMs - b.totalMs || a.id.localeCompare(b.id));
+type EstimateSort = {
+  key: "speech" | "cleanup" | "dictations" | "recognitionMs" | "cleanupMs" | "totalMs";
+  direction: "ascending" | "descending";
+};
+
+export function HistoryEstimateTable({ comparison, sort, onSort }: {
+  comparison: HistoryComparisons; sort: EstimateSort; onSort: (sort: EstimateSort) => void;
+}) {
+  const columns: { key: EstimateSort["key"]; label: string; hint?: string }[] = [
+    { key: "speech", label: "Speech engine / Model" },
+    { key: "cleanup", label: "Cleanup method / Model" },
+    { key: "dictations", label: "Dictations", hint: "in filtered history" },
+    { key: "recognitionMs", label: "Recognition", hint: `ms / ${comparison.referenceAudioMs / 1000} s audio` },
+    { key: "cleanupMs", label: "Cleanup model", hint: `ms / ${comparison.referenceChars} characters` },
+    { key: "totalMs", label: "Combined", hint: "ms / reference workload" },
+  ];
+  const rows = [...comparison.rows].sort((a, b) => {
+    const left = a[sort.key], right = b[sort.key];
+    const order = typeof left === "number" && typeof right === "number" ? left - right
+      : String(left).localeCompare(String(right), "en", { sensitivity: "base" });
+    return order * (sort.direction === "ascending" ? 1 : -1) || a.id.localeCompare(b.id);
+  });
   return <>
     <div className="comparison-legend" id="history-estimates-legend">
       Same reference workload for every combination: {comparison.referenceAudioMs / 1000} seconds of audio + {comparison.referenceChars} text characters (Unicode, not words or tokens).
       These are current predictions from the same estimator as the progress ring, including fixed overhead, not averages of the wall times below.
-      Sorted by combined estimate, fastest first. Lower is faster, not necessarily better recognition or cleanup quality.
+      Sorted by {columns.find((column) => column.key === sort.key)?.label}, {sort.direction}. Click a column header to sort; click again to reverse.
+      Lower timing estimates are faster, not necessarily better recognition or cleanup quality.
       Scroll horizontally for all columns.
     </div>
     <div className="comparison-scroll" role="region" aria-label="Comparable timing estimates" aria-describedby="history-estimates-legend" tabIndex={0}>
       <table className="comparison-table history-estimates">
         <caption className="visually-hidden">Normalized estimates for recorded engine and cleanup combinations</caption>
         <thead><tr>
-          <th scope="col" className="comparison-model">Speech engine / Model</th>
-          <th scope="col" className="comparison-model">Cleanup method / Model</th>
-          <th scope="col" className="comparison-number">Dictations<span>in filtered history</span></th>
-          <th scope="col" className="comparison-number">Recognition<span>ms / {comparison.referenceAudioMs / 1000} s audio</span></th>
-          <th scope="col" className="comparison-number">Cleanup model<span>ms / {comparison.referenceChars} characters</span></th>
-          <th scope="col" className="comparison-number">Combined<span>ms / reference workload</span></th>
+          {columns.map(({ key, label, hint }) => {
+            const active = sort.key === key;
+            const direction = active && sort.direction === "ascending" ? "descending" : "ascending";
+            return <th key={key} scope="col" className={key === "speech" || key === "cleanup" ? "comparison-model" : "comparison-number"} aria-sort={active ? sort.direction : "none"}>
+              <button type="button" className="estimate-sort" aria-label={`Sort by ${label}, ${direction}`} onClick={() => onSort({ key, direction })}>
+                {label}{active && <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d={sort.direction === "ascending" ? "M3 11 8 5 13 11Z" : "M3 5 8 11 13 5Z"} /></svg>}
+                {hint && <span>{hint}</span>}
+              </button>
+            </th>;
+          })}
         </tr></thead>
         <tbody>{rows.map((row) => <tr key={row.id}>
           <th scope="row" className="comparison-model"><span>{row.speech}</span></th>
@@ -64,6 +89,7 @@ export function HistoryEstimateTable({ comparison }: { comparison: HistoryCompar
 function HistoryEstimates({ entries, visibleEntries }: { entries: readonly HistoryEntry[]; visibleEntries: readonly HistoryEntry[] }) {
   const [result, setResult] = useState<{ selection: string; comparison?: HistoryComparisons; error?: string } | null>(null);
   const [revision, setRevision] = useState(0);
+  const [sort, setSort] = useState<EstimateSort>({ key: "totalMs", direction: "ascending" });
   const selection = JSON.stringify(visibleEntries.map((entry) => entry.at));
   useEffect(() => {
     let cancelled = false;
@@ -82,7 +108,7 @@ function HistoryEstimates({ entries, visibleEntries }: { entries: readonly Histo
     {!current && <div className="row note" role="status">Loading comparable estimates...</div>}
     {current?.error && <div className="row note error history-estimates-error" role="alert">{current.error}</div>}
     {current?.comparison && (current.comparison.rows.length > 0
-      ? <HistoryEstimateTable comparison={current.comparison} />
+      ? <HistoryEstimateTable comparison={current.comparison} sort={sort} onSort={setSort} />
       : <div className="row note">No comparable combinations in this selection yet. Complete a new dictation with history enabled to record its execution details.</div>)}
     <details className="comparison-help">
       <summary>How to read these estimates</summary>

@@ -19,6 +19,10 @@ function duration(ms: number | null) {
   return ms === null ? "Not run" : `${(ms / 1000).toFixed(2)} s (${ms} ms)`;
 }
 
+function normalizedTime(ms: number | null | undefined) {
+  return ms == null ? "N/A" : ms > 0 && ms < 0.1 ? "<0.1" : ms.toLocaleString(undefined, { maximumFractionDigits: 1 });
+}
+
 function bytes(count: number) {
   return count >= 1024 * 1024 ? `${(count / (1024 * 1024)).toFixed(2)} MiB` : `${(count / 1024).toFixed(1)} KiB`;
 }
@@ -74,7 +78,10 @@ export function TestResultDetails({ result: r, busy, replayDisabled, remove, rep
       <div>Recorded audio: <strong>{duration(r.audioMs)}</strong></div>
       <div>Prepared speech: <strong>{duration(r.preparedAudioMs)}</strong></div>
       <div>Recognition wall time: <strong>{duration(r.recognitionMs)}</strong></div>
+      <div>Recognition (ms / 10 s audio): <strong>{normalizedTime(r.normalized?.recognitionMsPer10s)}</strong></div>
       <div>Cleanup wall time: <strong>{duration(r.cleanupMs)}</strong></div>
+      <div>Cleanup (ms / 100 chars): <strong>{normalizedTime(r.normalized?.cleanupMsPer100Chars)}</strong></div>
+      <div>Cleanup input: <strong>{r.normalized?.cleanupInputChars ?? "Unknown"}</strong> characters after transcription normalization, before cleanup rules</div>
     </div>
     {r.attempts.map((attempt, i) => attempt.upload && <Row key={i} label={`Audio file for attempt ${i + 1}: ${attempt.upload.format === "opus" ? "Ogg Opus" : "WAV"}`}
       hint={<>{bytes(attempt.upload.inputBytes)} original WAV to {bytes(attempt.upload.uploadBytes)} upload file. Encoding: {duration(attempt.upload.encodingMs)} (included in recognition time). File sizes exclude multipart overhead and do not prove all bytes were sent.{attempt.upload.note && <> {attempt.upload.note}</>}</>} />)}
@@ -111,7 +118,7 @@ export function ComparisonTable({ id, title, results, busy, replayDisabled, remo
     return next;
   });
   return <>
-    <div className="comparison-legend" id={`${id}-legend`}>All step times are milliseconds. Recognition includes encoding, model setup and retries; total is recognition + cleanup, not encoding twice. Opus shows the prepared upload format, Smart the captured cleanup setting. Scroll horizontally for all columns; Details shows full text and configuration.</div>
+    <div className="comparison-legend" id={`${id}-legend`}>All step times are milliseconds. Recognition includes encoding, model setup and retries; total is recognition + cleanup, not encoding twice. Normalized columns scale successful stages to 10 seconds of prepared audio or 100 recognized input characters (after transcription normalization, before cleanup rules), never final output length. These are scaled measurements, not predictions; N/A means a failed/skipped stage or missing input data. Opus shows the prepared upload format, Smart the captured cleanup setting. Scroll horizontally for all columns; Details shows full text and configuration.</div>
     <div className="comparison-scroll" role="region" aria-label={`${title} comparison table`} aria-describedby={`${id}-legend`} tabIndex={0}>
       <table className="comparison-table">
         <caption className="visually-hidden">{title}: recognition, cleanup and audio-upload comparisons</caption>
@@ -123,7 +130,9 @@ export function ComparisonTable({ id, title, results, busy, replayDisabled, remo
           <th scope="col" className="comparison-flag">Smart</th>
           <th scope="col" className="comparison-number">Encode<span>ms</span></th>
           <th scope="col" className="comparison-number">Recognize<span>ms</span></th>
+          <th scope="col" className="comparison-number">Recognize<span>ms / 10 s audio</span></th>
           <th scope="col" className="comparison-number">Cleanup<span>ms</span></th>
+          <th scope="col" className="comparison-number">Cleanup<span>ms / 100 chars</span></th>
           <th scope="col" className="comparison-number">Total<span>ms</span></th>
           <th scope="col" className="comparison-preview">Result preview</th>
           <th scope="col" className="comparison-actions">Actions</th>
@@ -147,11 +156,20 @@ export function ComparisonTable({ id, title, results, busy, replayDisabled, remo
               <td className="comparison-model"><span>{r.cleanupEngine?.model ?? (r.config.cleanup.smart ? "Not run" : "Rules only")}</span><small>{r.cleanupEngine ? r.cleanupEngine.engine === "local" ? `Local / ${r.cleanupEngine.runtime}` : r.cleanupEngine.provider : r.cleanupStatus}</small>{r.cleanupError && <small className="error">Cleanup unavailable</small>}</td>
               <td className="comparison-flag"><Checkmark value={compressed} label="Compressed upload prepared" hint={`${requestedOpus ? "Requested Opus" : "Requested WAV or local recognition"}. File size excludes multipart overhead and does not confirm network transfer.`} /><small>{prepared.length ? bytes(uploadBytes) : "No file"}</small>{requestedOpus && compressed === false && <small className="comparison-warning">Used WAV</small>}{prepared.length > 1 && <small>{prepared.length} files</small>}</td>
               <td className="comparison-flag"><Checkmark value={r.config.cleanup.smart} label="Smart cleanup enabled" /></td>
-              {[encodeMs, r.recognitionMs, r.cleanupMs, totalMs].map((ms, index) => <td key={index} className={`comparison-number ${index === 3 ? "comparison-total" : ""}`} title={ms === null ? "Not run or incomplete; not a zero-time success" : duration(ms)}>{ms === null ? <span className="comparison-na">Not run</span> : ms.toLocaleString()}</td>)}
+              {[
+                { ms: encodeMs }, { ms: r.recognitionMs },
+                { ms: r.normalized?.recognitionMsPer10s ?? null, rate: `Recognition wall time scaled from ${r.preparedAudioMs} ms of prepared audio to 10 seconds` },
+                { ms: r.cleanupMs },
+                { ms: r.normalized?.cleanupMsPer100Chars ?? null, rate: `Cleanup wall time scaled from ${r.normalized?.cleanupInputChars ?? "unknown"} recognized input characters to 100 characters` },
+                { ms: totalMs },
+              ].map(({ ms, rate }, index) => <td key={index} className={`comparison-number ${index === 5 ? "comparison-total" : ""}`}
+                title={rate ? ms === null ? "Normalized timing unavailable: stage failed/skipped or input data is missing or empty" : rate : ms === null ? "Not run or incomplete; not a zero-time success" : duration(ms)}>
+                {ms === null ? <span className="comparison-na">{rate ? "N/A" : "Not run"}</span> : rate ? normalizedTime(ms) : ms.toLocaleString()}
+              </td>)}
               <td className="comparison-preview"><div>{(r.text || r.raw).slice(0, 240) || "No text"}{(r.text || r.raw).length > 240 && "..."}</div>{r.error && <small className="error">Failed; open Details</small>}{r.interrupted && <small className="comparison-warning">Partial microphone recording</small>}</td>
               <td className="comparison-actions"><button className="btn" aria-expanded={open} aria-controls={detailsId} aria-label={`Details for test ${r.id} in ${title}`} onClick={() => toggle(r.id)}>{open ? "Close" : "Details"}</button><button className="btn" disabled={replayDisabled || !r.canReplay} aria-label={`Replay test ${r.id} with current settings`} title={r.canReplay ? "Run the original audio again with current settings; adds a row to the current table" : "Audio is no longer in memory; saved tables do not store recordings"} onClick={() => replay(r.id)}>Replay</button></td>
             </tr>
-            <tr className="comparison-expanded" id={detailsId} hidden={!open}><td colSpan={11}>{open && <TestResultDetails result={r} busy={busy} replayDisabled={replayDisabled} remove={remove} replay={replay} />}</td></tr>
+            <tr className="comparison-expanded" id={detailsId} hidden={!open}><td colSpan={13}>{open && <TestResultDetails result={r} busy={busy} replayDisabled={replayDisabled} remove={remove} replay={replay} />}</td></tr>
           </Fragment>;
         })}</tbody>
       </table>
@@ -279,17 +297,19 @@ export function TestingPage({ s, phase, go, ov, settingsSaving, toast }: PagePro
       <Row label={`${state?.recordingCount ?? 0} shared ${state?.recordingCount === 1 ? "recording" : "recordings"} / ${bytes(state?.audioBytes ?? 0)} of 64 MiB retained`} hint="Audio is shared across current and saved tables for replay during this session. Saving a table never saves its audio; after restarting, the table remains but its Replay buttons are unavailable." />
     </Section>
     <Section title="Saved tables">
+      <Row label="Saved tables are not automatically pruned" hint="Saved comparisons have no expiry and survive restarts. Amber removes them only when you explicitly delete a table. At the 10-table limit, new saves are blocked rather than replacing older tables. Audio is session-only; losing Replay after a restart does not delete the saved comparison." />
       <Row label={!state || (state.tableBusy && !savedTables.length) ? "Loading saved tables..." : `${savedTables.length} / 10 saved tables`} hint={ov.platform === "linux" ? "Saving requires an unlocked Secret Service wallet. If storage is unavailable, the current table stays intact; no plaintext copy is written. Unlock your wallet and reload saved tables to retry." : "Saved tables use Windows account encryption. Audio and unsaved comparisons remain session-only."}>
         <button className="btn" disabled={locked || active} onClick={() => void run("reload_test_tables")}>Reload saved tables</button>
       </Row>
+      {state?.tableStoragePath && <Row label="Saved-table storage file" hint={state.tableStoragePath} />}
       {state?.tableStorageError && <div className="row"><div className="note error" role="alert">{state.tableStorageError}</div></div>}
-      {state && !state.tableBusy && !savedTables.length && !state.tableStorageError && <Row label="No saved tables yet" hint="Save a completed comparison above to keep it across restarts and begin another table." />}
+      {state && !state.tableBusy && !savedTables.length && !state.tableStorageError && <Row label="No saved tables loaded" hint="Save a completed comparison above to keep it across restarts. If you previously saved tables, check the storage location shown here; an empty list does not mean Amber pruned them." />}
     </Section>
-    {savedTables.map((table) => <SavedTableSection key={table.id} table={table} busy={locked || active} replayDisabled={replayDisabled} replay={replay} remove={(id) => run("delete_test_table", id)} />)}
+    {savedTables.map((table) => <SavedTableSection key={table.id} table={table} busy={locked || active || !!state?.tableStorageError} replayDisabled={replayDisabled} replay={replay} remove={(id) => run("delete_test_table", id)} />)}
     <Section>
       <details className="comparison-help">
         <summary>Recording retention, timing and privacy</summary>
-        <Row label="Up to 20 current results and 64 MiB of audio in memory" hint="Original uncompressed recordings stay in memory for replay, not on disk. Replays share audio instead of duplicating it. The least recently used audio is released when the memory budget is reached; comparison rows remain with replay disabled. Clearing or deleting rows releases audio when no remaining comparison uses it. Only explicitly saved tables survive quitting. Tests never enter ordinary history or statistics. Selected servers can retain what you send; cancellation cannot recall sent data." />
+        <Row label="Up to 20 current results and 64 MiB of audio in memory" hint="Unsaved results beyond the newest 20 are removed; save a table before continuing to keep those rows. Original uncompressed recordings stay in memory for replay, not on disk. Replays share audio instead of duplicating it. The least recently used audio is released when the memory budget is reached; saved comparison rows remain with replay disabled. Clearing or deleting rows releases audio when no remaining comparison uses it. Only explicitly saved tables survive quitting. Tests never enter ordinary history or statistics. Selected servers can retain what you send; cancellation cannot recall sent data." />
         <Row label="Reuse the same recording for a fair comparison" hint="Change Engine, upload format or Cleanup, then select Replay on a row. Each run starts from the same lossless WAV, never a previously compressed copy, and adds a row to the current table. Testing does not use live chunking, app profiles, snippets, terminal commands, or delivery formatting. Wall times include model setup, encoding, retries and local fallback; cleanup includes rules and smart model loading. A total is shown only when both recognition and cleanup timings exist. Network transfer and server processing are not timed separately." />
         <Row label="Settings are captured when you start each run" hint="Changing settings does not relabel old rows. Model names identify the actual selected local model or the requested remote model, not independently verified server internals. Local threads and keep-loaded values are captured requests, not measurements of whether a model was already warm. Leaving this page does not cancel a run; recordings stop after ten minutes. Native model loading may need to finish after cancellation." />
       </details>
