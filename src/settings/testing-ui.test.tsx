@@ -7,6 +7,176 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { Overview, Phase, Settings, TestResult, TestingState } from "../shared/types";
 import type { PageProps } from "./App";
 import { ComparisonTable, TestingPage, TestResultDetails } from "./pages/Testing";
+import { BenchmarkCandidates, BenchmarkCosts, BenchmarkConfirmation, BenchmarkDialog, BenchmarkResults } from "./pages/Benchmark";
+import type { BenchmarkPlan, BenchmarkRun } from "../shared/types";
+
+const benchmarkPlan: BenchmarkPlan = {
+  id: "plan", sourceTestId: 7, audioMs: 1000, audioBytes: 32044, notices: ["Catalog may be incomplete"],
+  jobs: [{ target: { id: "groq", name: "Groq", provider: "groq", baseUrl: "https://api.groq.com/openai/v1", connection: null }, model: "speech", estimate: null }],
+};
+
+test("batch plan shows endpoints, aggregate cost caution and explicit consent gate", () => {
+  for (const [confirmed, disabled, allowed] of [[false, false, false], [true, true, false], [true, false, true]]) {
+    const html = renderToStaticMarkup(<BenchmarkConfirmation plan={benchmarkPlan} confirmed={confirmed} disabled={disabled} setConfirmed={() => assert.fail("SSR action")} start={() => assert.fail("automatic inference")} />);
+    assert.match(html, /1 \/ 64 requests/);
+    assert.match(html, /https:\/\/api.groq.com\/openai\/v1/);
+    assert.match(html, /Aggregate cost is unknown, not zero/);
+    assert.match(html, /including across providers/);
+    assert.match(html, /No cleanup, fallback or protocol retries/);
+    assert.equal(/disabled=""[^>]*>Run confirmed comparison/.test(html), !allowed);
+  }
+  const empty = renderToStaticMarkup(<BenchmarkConfirmation plan={{ ...benchmarkPlan, jobs: [] }} confirmed={true} disabled={false} setConfirmed={() => {}} start={() => assert.fail("empty plan ran")} />);
+  assert.match(empty, /disabled=""[^>]*>Run confirmed comparison/);
+});
+
+test("batch ranking excludes failed and cancelled requests and exposes transcripts", () => {
+  const run: BenchmarkRun = { plan: benchmarkPlan, finished: true, rows: [
+    { job: { ...benchmarkPlan.jobs[0], model: "failed" }, status: "error", ms: 1, realTimeFactor: null, transcript: "", error: "Safe failure" },
+    { job: { ...benchmarkPlan.jobs[0], model: "slow" }, status: "success", ms: 900, realTimeFactor: 0.9, transcript: "Slow <text>", error: null },
+    { job: { ...benchmarkPlan.jobs[0], model: "fast" }, status: "success", ms: 100, realTimeFactor: 0.1, transcript: "Different words", error: null },
+    { job: { ...benchmarkPlan.jobs[0], model: "cancelled" }, status: "cancelled", ms: null, realTimeFactor: null, transcript: "", error: null },
+  ] };
+  const html = renderToStaticMarkup(<BenchmarkResults run={run} />);
+  assert.match(html, /4 \/ 4 finished/);
+  assert.ok(html.indexOf("Groq / fast") < html.indexOf("Groq / slow"));
+  assert.match(html, /Slow &lt;text&gt;/);
+  assert.match(html, /Safe failure/);
+  assert.match(html, /cancelled/);
+  assert.match(html, /0.100/);
+  assert.match(html, /not an accuracy score/);
+  assert.equal((html.match(/<td>#[12]<\/td>/g) ?? []).length, 2);
+});
+
+test("batch popup is inert on render and exposes cancellation while running", () => {
+  const state: TestingState = { revision: 1, phase: "recognizing", active: null, results: [], savedTables: [],
+    audioBytes: 0, recordingCount: 0, tableBusy: false, tableStorageError: null,
+    benchmark: { plan: benchmarkPlan, rows: [], finished: false } };
+  const html = renderToStaticMarkup(<BenchmarkDialog state={state} blocked={false} close={() => assert.fail("SSR close")} />);
+  assert.match(html, /<dialog/);
+  assert.match(html, /<fieldset disabled=""/);
+  assert.match(html, /All configured credentials \/ providers/);
+  assert.match(html, /Cancel active request and queue/);
+  assert.match(html, /disabled=""[^>]*>Clear comparison results/);
+  assert.match(html, /Closing retains results until you clear them/);
+  assert.match(html, /Opening this popup does not discover models or run inference/);
+  assert.doesNotMatch(html, /Run confirmed comparison/);
+  state.phase = "cancelling";
+  assert.match(renderToStaticMarkup(<BenchmarkDialog state={state} blocked={false} close={() => {}} />), /disabled=""[^>]*>Cancel active request and queue/);
+});
+
+test("batch actions plan without inference, require consent, invalidate edits and cancel the active ID", async (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const calls: { command: string; args: Record<string, unknown> }[] = [];
+  let planReply = benchmarkPlan;
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { __TAURI_INTERNALS__: {
+    invoke: async (command: string, args: Record<string, unknown>) => {
+      calls.push({ command, args });
+      if (command === "get_benchmark_targets") return [benchmarkPlan.jobs[0].target];
+      if (command === "plan_benchmark") return planReply;
+      assert.ok(["start_benchmark", "cancel_test_recording", "clear_benchmark_results"].includes(command));
+    },
+  } } });
+  t.after(() => { if (previous) Object.defineProperty(globalThis, "window", previous); else Reflect.deleteProperty(globalThis, "window"); });
+  const slots: unknown[] = [], refs: { current: unknown }[] = [];
+  let index = 0, refIndex = 0, mounted = false;
+  let effect: (() => void) | undefined;
+  t.mock.method(React, "useState", ((initial: unknown) => {
+    const i = index++;
+    if (!(i in slots)) slots[i] = initial;
+    return [slots[i], (value: unknown) => { slots[i] = value; }];
+  }) as typeof React.useState);
+  t.mock.method(React, "useRef", ((initial: unknown) => refs[refIndex++] ??= { current: initial }) as typeof React.useRef);
+  t.mock.method(React, "useEffect", ((run: () => void) => { if (!mounted) effect = run; }) as typeof React.useEffect);
+  const state: TestingState = { revision: 1, phase: "idle", active: null, results: [result], savedTables: [], audioBytes: 32044,
+    recordingCount: 1, tableBusy: false, tableStorageError: null };
+  const render = () => { index = 0; refIndex = 0; return BenchmarkDialog({ state, blocked: false, close: () => {} }); };
+  type Node = React.ReactElement<Record<string, any>>;
+  const nodes = (node: React.ReactNode): Node[] => React.Children.toArray(node).flatMap((child) => {
+    if (!React.isValidElement<Record<string, any>>(child)) return [];
+    return [child, ...nodes(child.props.children)];
+  });
+  const button = (tree: React.ReactNode, text: string) => nodes(tree).find((n) => n.type === "button" && n.props.children === text)!;
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  render(); effect?.(); mounted = true; await settle();
+  assert.deepEqual(calls.map((c) => c.command), ["get_benchmark_targets"]);
+  let tree = render();
+  button(tree, "Build upload plan").props.onClick(); await settle(); tree = render();
+  assert.equal(calls[1].command, "plan_benchmark");
+  assert.equal(calls[1].args.sourceTestId, result.id);
+  assert.equal(calls.some((c) => c.command === "start_benchmark"), false);
+  let confirmation = nodes(tree).find((n) => n.type === BenchmarkConfirmation)!;
+  assert.equal(confirmation.props.confirmed, false);
+  confirmation.props.setConfirmed(true); tree = render();
+  // Changing the scope invalidates both the paid-upload plan and its consent.
+  nodes(tree).find((n) => n.type === "select" && n.props.value === "one")!.props.onChange({ target: { value: "all" } });
+  tree = render(); assert.equal(nodes(tree).some((n) => n.type === BenchmarkConfirmation), false);
+  button(tree, "Build upload plan").props.onClick(); await settle(); tree = render();
+  confirmation = nodes(tree).find((n) => n.type === BenchmarkConfirmation)!;
+  assert.equal(confirmation.props.confirmed, false);
+  confirmation.props.setConfirmed(true); tree = render();
+  nodes(tree).find((n) => n.type === BenchmarkConfirmation)!.props.start(); await settle();
+  assert.deepEqual(calls.at(-1), { command: "start_benchmark", args: { planId: "plan", selectedJobs: [0], confirmed: true } });
+  planReply = { ...benchmarkPlan, jobs: Array.from({ length: 100 }, (_, i) => ({ ...benchmarkPlan.jobs[0], model: `model-${i}` })) };
+  tree = render(); button(tree, "Build upload plan").props.onClick(); await settle(); tree = render();
+  let candidates = nodes(tree).find((n) => n.type === BenchmarkCandidates)!;
+  assert.deepEqual(candidates.props.selectedJobs, [], "large catalogs must not silently select the first 64");
+  candidates.props.change([1, 99]); tree = render();
+  confirmation = nodes(tree).find((n) => n.type === BenchmarkConfirmation)!;
+  assert.deepEqual(confirmation.props.plan.jobs.map((j: { model: string }) => j.model), ["model-1", "model-99"]);
+  confirmation.props.setConfirmed(true); tree = render();
+  candidates = nodes(tree).find((n) => n.type === BenchmarkCandidates)!;
+  candidates.props.change([99]); tree = render();
+  confirmation = nodes(tree).find((n) => n.type === BenchmarkConfirmation)!;
+  assert.equal(confirmation.props.confirmed, false, "model selection changes revoke consent");
+  confirmation.props.setConfirmed(true); tree = render();
+  nodes(tree).find((n) => n.type === BenchmarkConfirmation)!.props.start(); await settle();
+  assert.deepEqual(calls.at(-1), { command: "start_benchmark", args: { planId: "plan", selectedJobs: [99], confirmed: true } });
+  state.phase = "recognizing"; state.active = result;
+  state.benchmark = { plan: benchmarkPlan, rows: [], finished: false };
+  tree = render(); button(tree, "Cancel active request and queue").props.onClick(); await settle();
+  assert.deepEqual(calls.at(-1), { command: "cancel_test_recording", args: { id: result.id } });
+  state.phase = "idle"; state.active = null; state.benchmark.finished = true;
+  tree = render();
+  assert.equal(button(tree, "Clear comparison results").props.disabled, false);
+  // Clearing also revokes an idle pending plan and its consent.
+  button(tree, "Build upload plan").props.onClick(); await settle(); tree = render();
+  button(tree, "Clear comparison results").props.onClick(); await settle(); tree = render();
+  assert.equal(calls.at(-1)?.command, "clear_benchmark_results");
+  assert.equal(nodes(tree).some((n) => n.type === BenchmarkConfirmation), false);
+  state.benchmark = null; tree = render();
+  assert.equal(nodes(tree).some((n) => n.type === BenchmarkResults), false);
+});
+
+test("large candidate catalogs expose selection without implying all models will run", () => {
+  const plan = { ...benchmarkPlan, jobs: Array.from({ length: 100 }, (_, i) => ({ ...benchmarkPlan.jobs[0], model: `model-${i}` })) };
+  const html = renderToStaticMarkup(<BenchmarkCandidates plan={plan} selectedJobs={[99]} change={() => {}} disabled={false} />);
+  assert.match(html, /1 \/ 100 candidates/);
+  assert.match(html, /no models were selected automatically/);
+  assert.match(html, /disabled=""[^>]*>Select all candidates/);
+  assert.match(html, /Clear model selection/);
+  assert.equal((html.match(/checked=""/g) ?? []).length, 1);
+  const oversized = renderToStaticMarkup(<BenchmarkConfirmation plan={plan} confirmed={true} setConfirmed={() => {}} disabled={false} start={() => assert.fail("oversized plan ran")} />);
+  assert.match(oversized, /disabled=""[^>]*>Run confirmed comparison/);
+});
+
+test("cost summaries distinguish known subtotal, unknown prices and zero without claiming billing", () => {
+  const priced = { ...benchmarkPlan.jobs[0], estimate: { usd: 0.000111, usdPerHour: 0.04, wavSeconds: 1.2,
+    billedSeconds: 10, minimumSeconds: 10, source: "https://console.groq.com/docs/speech-to-text", checkedAt: "2026-11-27" } };
+  const html = renderToStaticMarkup(<BenchmarkCosts jobs={[priced, benchmarkPlan.jobs[0]]} />);
+  assert.match(html, /\$0.000111 USD/);
+  assert.match(html, /1 unknown-price requests/);
+  assert.match(html, /Aggregate cost is unknown, not zero/);
+  assert.match(html, /not actual billing or a spending cap/);
+  const knownZero = renderToStaticMarkup(<BenchmarkCosts jobs={[{ ...priced, estimate: { ...priced.estimate, usd: 0 } }]} />);
+  assert.match(knownZero, /\$0.000000 USD/);
+  assert.match(knownZero, /0 unknown-price requests/);
+  assert.doesNotMatch(knownZero, /Aggregate cost is unknown/);
+  const detail = renderToStaticMarkup(<BenchmarkConfirmation plan={{ ...benchmarkPlan, jobs: [priced] }} confirmed={false} disabled={false} setConfirmed={() => {}} start={() => {}} />);
+  assert.match(detail, /10 s minimum/);
+  assert.match(detail, /1.200 s WAV including padding/);
+  assert.match(detail, /https:\/\/console.groq.com\/docs\/speech-to-text/);
+  assert.match(detail, /2026-11-27/);
+});
 
 const result: TestResult = {
   id: 7, at: 1700000000000, recordingId: 3, sourceTestId: 3, canReplay: true,

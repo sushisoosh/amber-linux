@@ -31,3 +31,4 @@ pub mod terminal;
 pub mod text;
 pub mod testing;
 pub mod insertion;
+pub mod benchmark;

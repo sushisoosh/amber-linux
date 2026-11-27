@@ -18,6 +18,8 @@ struct Inner {
     session: Session,
     cancel: CancellationToken,
     stop: Option<mpsc::Sender<()>>,
+    benchmark_plan: Option<(amber_core::benchmark::Plan, amber_core::benchmark::CredentialBindings)>,
+    benchmark_revision: u64,
 }
 
 pub struct Testing(Mutex<Inner>, PathBuf);
@@ -31,6 +33,14 @@ impl Testing {
     }
 
     pub fn snapshot(&self) -> Session { self.0.lock().unwrap().session.snapshot() }
+
+    fn clear_benchmark(&self) -> Result<Session, String> {
+        let mut inner = self.0.lock().unwrap();
+        inner.session.clear_benchmark()?;
+        inner.benchmark_plan = None;
+        inner.benchmark_revision += 1;
+        Ok(inner.session.snapshot())
+    }
 
     fn prepare(&self, change: TableChange) -> Result<(TableTransaction, Session), String> {
         let mut inner = self.0.lock().unwrap();
@@ -113,6 +123,217 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
 
 pub fn replay(app: &AppHandle, source_test_id: u64) -> Result<(), String> {
     begin(app, Some(source_test_id))
+}
+
+fn benchmark_targets(core: &Core) -> Vec<amber_core::benchmark::Target> {
+    use amber_core::{benchmark::{supported, Target}, providers};
+    let settings = core.settings();
+    let mut targets = Vec::new();
+    for provider in providers::ALL {
+        if !supported(provider) { continue; }
+        let bases = if provider.id == "custom" {
+            vec![settings.server.base_url.clone(), settings.cleanup.base_url.clone()]
+        } else { vec![provider.base_url.to_string()] };
+        for base in bases {
+            if providers::check_base_url(&base).is_err() || core.key_for(provider.id, &base).is_none() { continue; }
+            let id = format!("{}:{base}", provider.id);
+            if targets.iter().any(|t: &Target| t.id == id) { continue; }
+            targets.push(Target { id, name: provider.name.into(), provider: provider.id.into(), base_url: base, connection: None });
+        }
+    }
+    for connection in &settings.connections {
+        let Ok(c) = connection.normalized() else { continue };
+        let Some(provider) = providers::by_id(&c.provider) else { continue };
+        if !supported(provider) || core.connection_key(&c).ok().flatten().is_none() { continue; }
+        targets.push(Target { id: c.id.clone(), name: c.name.clone(), provider: c.provider.clone(), base_url: c.base_url.clone(), connection: Some(c) });
+    }
+    targets
+}
+
+fn benchmark_key(core: &Core, target: &amber_core::benchmark::Target) -> Result<String, String> {
+    let key = if let Some(c) = &target.connection { core.connection_key(c)? }
+        else { core.key_for(&target.provider, &target.base_url) };
+    key.ok_or_else(|| "A selected credential is no longer configured. Build a new plan.".into())
+}
+
+#[tauri::command]
+pub fn get_benchmark_targets(app: AppHandle) -> Vec<amber_core::benchmark::Target> {
+    benchmark_targets(&app.state::<Core>())
+}
+
+#[tauri::command]
+pub fn clear_benchmark_results(app: AppHandle) -> Result<(), String> {
+    let snapshot = app.state::<Core>().testing.clear_benchmark()?;
+    emit(&app, snapshot);
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkSelection { target_id: String, manual_models: Vec<String> }
+
+#[tauri::command]
+pub async fn plan_benchmark(app: AppHandle, source_test_id: u64, selections: Vec<BenchmarkSelection>, discover: bool) -> Result<amber_core::benchmark::Plan, String> {
+    if selections.is_empty() || selections.len() > 80 || selections.iter().any(|s| s.manual_models.len() > 64) {
+        return Err("Select 1-80 configured credentials and at most 64 models per credential".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        use amber_core::{benchmark, connections};
+        let core = app.state::<Core>();
+        let targets = benchmark_targets(&core);
+        let (audio, revision) = {
+            let mut inner = core.testing.0.lock().unwrap();
+            inner.session.ensure_idle()?;
+            let audio = inner.session.recording(source_test_id).ok_or("This sample has expired. Record another test.")?.1;
+            inner.benchmark_plan = None;
+            inner.benchmark_revision += 1;
+            (audio, inner.benchmark_revision)
+        };
+        let mut plan = benchmark::Plan { id: amber_core::api::new_key(), source_test_id, audio_ms: audio.prepared_audio_ms,
+            audio_bytes: audio.wav.len(), jobs: Vec::new(), notices: Vec::new() };
+        drop(audio); // Planning must not pin audio beyond the session's retention budget.
+        let mut bindings = benchmark::CredentialBindings::new(&plan.id);
+        let mut seen = std::collections::HashSet::new();
+        for selection in selections {
+            if !seen.insert(selection.target_id.clone()) { return Err("Duplicate credential selection".into()); }
+            let target = targets.iter().find(|t| t.id == selection.target_id).ok_or("A configured credential changed. Reload the comparison.")?;
+            let key = {
+                let _credentials = core.credential_guard();
+                benchmark_key(&core, target)?
+            };
+            bindings.bind(&target.id, &key);
+            let catalog = if discover {
+                let connection = target.connection.clone().unwrap_or(connections::Connection { id: "conn_benchmark".into(),
+                    name: target.name.clone(), provider: target.provider.clone(), base_url: target.base_url.clone() });
+                match connections::discover(&connection, &key) {
+                    Ok(catalog) => {
+                        if catalog.truncated { plan.notices.push(format!("{}: catalog truncated; not all models were discovered", target.name)); }
+                        Some(catalog)
+                    }
+                    Err(_) => { plan.notices.push(format!("{}: catalog unavailable; using presets and explicit manual models only", target.name)); None }
+                }
+            } else { None };
+            drop(key);
+            let jobs = benchmark::jobs(target, catalog.as_ref(), &selection.manual_models)?;
+            if jobs.is_empty() { plan.notices.push(format!("{}: no verified speech models. Add manual IDs only after checking audio compatibility.", target.name)); }
+            plan.jobs.extend(jobs);
+            if plan.jobs.len() > benchmark::CANDIDATE_LIMIT {
+                return Err("More than 4096 candidates. Select fewer credentials or disable discovery and enter manual IDs.".into());
+            }
+        }
+        // Discovery may have awaited HTTP while a credential was edited. Validate every
+        // selected account again, then publish atomically with respect to key changes.
+        let _credentials = core.credential_guard();
+        for target in targets.iter().filter(|t| seen.contains(&t.id)) {
+            let key = benchmark_key(&core, target)?;
+            bindings.check(&target.id, Some(&key))?;
+        }
+        let mut inner = core.testing.0.lock().unwrap();
+        inner.session.ensure_idle()?;
+        if inner.benchmark_revision != revision { return Err("This plan was cleared or superseded. Build a new plan.".into()); }
+        let audio = inner.session.recording(source_test_id).ok_or("This sample expired. Record another test.")?.1;
+        for job in &mut plan.jobs { job.estimate = benchmark::estimate(job, &audio.wav); }
+        inner.benchmark_plan = Some((plan.clone(), bindings));
+        Ok(plan)
+    }).await.map_err(|_| "The comparison planning worker failed".to_string())?
+}
+
+#[tauri::command]
+pub fn start_benchmark(app: AppHandle, plan_id: String, selected_jobs: Vec<usize>, confirmed: bool) -> Result<(), String> {
+    if !confirmed { return Err("Confirm paid audio uploads before starting".into()); }
+    #[cfg(target_os = "linux")]
+    if crate::linux_desktop::session_is_blocked() { return Err("Unlock the desktop before starting a comparison.".into()); }
+    let core = app.state::<Core>();
+    let credentials = core.credential_guard();
+    // Resolve identities before taking the Testing mutex (settings writes use that order).
+    let settings = core.settings();
+    let targets = benchmark_targets(&core);
+    let (plan, bindings) = {
+        let inner = core.testing.0.lock().unwrap();
+        inner.session.ensure_idle()?;
+        let (plan, bindings) = inner.benchmark_plan.as_ref().filter(|(p, _)| p.id == plan_id)
+            .ok_or("This plan expired. Build a new plan.")?;
+        (plan.select(&selected_jobs)?, bindings.clone())
+    };
+    let mut keys = std::collections::HashMap::new();
+    for job in &plan.jobs {
+        if !targets.contains(&job.target) { return Err("A selected endpoint or credential changed. Build a new plan.".into()); }
+        let key = benchmark_key(&core, &job.target)?;
+        bindings.check(&job.target.id, Some(&key))?;
+        keys.insert(job.target.id.clone(), key);
+    }
+    let mut inner = core.testing.0.lock().unwrap();
+    inner.session.ensure_idle()?;
+    if inner.benchmark_plan.as_ref().is_none_or(|(p, _)| p.id != plan_id) { return Err("This plan expired. Build a new plan.".into()); }
+    let (recording_id, audio) = inner.session.recording(plan.source_test_id).ok_or("This sample expired. Build a new plan.")?;
+    plan.validate(&audio)?;
+    let id = inner.session.allocate_test_id()?;
+    crate::dictation::reserve_test(&app)?;
+    #[cfg(target_os = "linux")]
+    if crate::linux_desktop::session_is_blocked() {
+        core.dictation.release_test();
+        return Err("Unlock the desktop before starting a comparison.".into());
+    }
+    let mut result = TestResult::new(id, crate::memory::now_ms(), &settings);
+    result.source_test_id = Some(plan.source_test_id);
+    result.recording_id = Some(recording_id);
+    result.audio_ms = audio.audio_ms;
+    result.prepared_audio_ms = audio.prepared_audio_ms;
+    if let Err(error) = inner.session.begin(result) { core.dictation.release_test(); return Err(error); }
+    inner.session.update(id, Phase::Recognizing);
+    let run = amber_core::benchmark::Run::new(plan);
+    inner.session.benchmark = Some(run.clone());
+    inner.benchmark_plan = None;
+    inner.cancel = CancellationToken::default();
+    let cancel = inner.cancel.clone();
+    let snapshot = inner.session.snapshot();
+    drop(inner);
+    drop(credentials);
+    emit(&app, snapshot);
+    let worker_app = app.clone();
+    let spawned = std::thread::Builder::new().name("amber-benchmark".into()).spawn(move || {
+        let app = worker_app;
+        let core = app.state::<Core>();
+        let _quiet = crate::diag::silence();
+        let mut run = run;
+        let options = amber_core::engine::TranscribeOptions::new(&settings.language, &settings.vocabulary);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run.execute(&audio, &cancel, |job, wav, cancel| amber_core::benchmark::transcribe(job, &keys[&job.target.id], wav, &options, cancel), |run| {
+                let mut inner = core.testing.0.lock().unwrap();
+                inner.session.benchmark = Some(run.clone());
+                inner.session.revision += 1;
+                let snapshot = inner.session.snapshot();
+                drop(inner);
+                emit(&app, snapshot);
+            });
+        }));
+        if outcome.is_err() {
+            for row in &mut run.rows {
+                if matches!(row.status, amber_core::benchmark::Status::Queued | amber_core::benchmark::Status::Running) {
+                    row.status = amber_core::benchmark::Status::Error;
+                    row.error = Some("Comparison worker failed; no retry was attempted".into());
+                }
+            }
+            run.finished = true;
+        }
+        let mut inner = core.testing.0.lock().unwrap();
+        inner.session.benchmark = Some(run);
+        inner.session.cancel();
+        inner.session.settled();
+        core.dictation.release_test();
+        let snapshot = inner.session.snapshot();
+        drop(inner);
+        emit(&app, snapshot);
+    });
+    if spawned.is_err() {
+        let mut inner = core.testing.0.lock().unwrap();
+        inner.session.benchmark = None;
+        inner.session.cancel(); inner.session.settled();
+        core.dictation.release_test();
+        let snapshot = inner.session.snapshot(); drop(inner); emit(&app, snapshot);
+        return Err("Could not start comparison worker".into());
+    }
+    Ok(())
 }
 
 fn begin(app: &AppHandle, source_test_id: Option<u64>) -> Result<(), String> {
@@ -313,6 +534,40 @@ mod tests {
     }
 
     fn testing() -> Testing { Testing(Mutex::new(Inner::default()), PathBuf::new()) }
+
+    #[test]
+    fn clear_comparison_discards_pending_credentials_and_invalidates_inflight_planning() {
+        use amber_core::benchmark::{CredentialBindings, Plan, Run};
+        let testing = testing();
+        let plan = Plan { id: "pending".into(), source_test_id: 1, audio_ms: 1000, audio_bytes: 4, jobs: vec![], notices: vec![] };
+        let mut bindings = CredentialBindings::new(&plan.id);
+        bindings.bind("groq", "private-key");
+        {
+            let mut inner = testing.0.lock().unwrap();
+            inner.benchmark_plan = Some((plan.clone(), bindings));
+            inner.benchmark_revision = 7;
+            let mut run = Run::new(plan);
+            run.finished = true;
+            inner.session.benchmark = Some(run);
+            inner.session.begin(TestResult::new(1, 0, &Settings::default())).unwrap();
+        }
+        let pending_snapshot = serde_json::to_string(&testing.snapshot()).unwrap();
+        for forbidden in ["private-key", "fingerprints", "bindings", "benchmarkPlan"] { assert!(!pending_snapshot.contains(forbidden)); }
+        assert!(testing.clear_benchmark().is_err());
+        {
+            let mut inner = testing.0.lock().unwrap();
+            assert!(inner.benchmark_plan.is_some());
+            assert_eq!(inner.benchmark_revision, 7);
+            inner.session.cancel(); inner.session.settled();
+        }
+        let snapshot = testing.clear_benchmark().unwrap();
+        assert!(snapshot.benchmark.is_none());
+        let inner = testing.0.lock().unwrap();
+        assert!(inner.benchmark_plan.is_none());
+        assert_eq!(inner.benchmark_revision, 8, "an earlier planning worker cannot republish its plan");
+        let json = serde_json::to_string(&snapshot).unwrap();
+        for forbidden in ["private-key", "fingerprints", "bindings", "pending"] { assert!(!json.contains(forbidden)); }
+    }
 
     fn change(testing: &Testing, store: &impl TableStore, change: TableChange) -> Result<(), String> {
         let reload = matches!(change, TableChange::Reload);

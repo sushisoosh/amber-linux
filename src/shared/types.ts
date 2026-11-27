@@ -396,6 +396,7 @@ export interface SavedTestTable {
 }
 
 export interface TestingState {
+  benchmark?: BenchmarkRun | null;
   revision: number;
   phase: TestPhase;
   active: TestResult | null;
@@ -407,3 +408,38 @@ export interface TestingState {
   audioBytes: number;
   recordingCount: number;
 }
+
+export interface BenchmarkTarget {
+  id: string;
+  name: string;
+  provider: string;
+  baseUrl: string;
+  connection: Connection | null;
+}
+export interface BenchmarkCostEstimate {
+  usd: number;
+  usdPerHour: number;
+  wavSeconds: number;
+  billedSeconds: number;
+  minimumSeconds: number;
+  source: string;
+  checkedAt: string;
+}
+export interface BenchmarkJob { target: BenchmarkTarget; model: string; estimate: BenchmarkCostEstimate | null }
+export interface BenchmarkPlan {
+  id: string;
+  sourceTestId: number;
+  audioMs: number;
+  audioBytes: number;
+  jobs: BenchmarkJob[];
+  notices: string[];
+}
+export interface BenchmarkRow {
+  job: BenchmarkJob;
+  status: "queued" | "running" | "success" | "error" | "cancelled";
+  ms: number | null;
+  realTimeFactor: number | null;
+  transcript: string;
+  error: string | null;
+}
+export interface BenchmarkRun { plan: BenchmarkPlan; rows: BenchmarkRow[]; finished: boolean }

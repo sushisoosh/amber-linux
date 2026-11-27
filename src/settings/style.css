@@ -1095,3 +1095,13 @@ textarea:focus-visible {
     right: 16px;
   }
 }
+/* Native dialog supplies modal focus containment and Escape handling. */
+.benchmark-dialog { width: min(1100px, 94vw); max-height: 90vh; overflow: auto; padding: 24px; border: 1px solid var(--outline); border-radius: var(--radius); background: var(--surface); color: var(--text); }
+.benchmark-dialog::backdrop { background: #0009; }
+.benchmark-dialog fieldset { border: 0; padding: 0; display: grid; gap: 14px; }
+.benchmark-dialog label { display: block; margin: 12px 0; }
+.benchmark-dialog select, .benchmark-dialog input:not([type="checkbox"]) { display: block; width: 100%; margin-top: 6px; }
+.benchmark-dialog small { display: block; overflow-wrap: anywhere; }
+.benchmark-dialog ul { max-height: 250px; overflow: auto; padding-left: 24px; }
+.benchmark-dialog li { margin-bottom: 8px; overflow-wrap: anywhere; }
+.benchmark-transcript { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; min-width: 200px; max-width: 500px; max-height: 240px; overflow: auto; }

@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { SavedTestTable, TestConfig, TestEngine, TestResult, TestingState } from "../../shared/types";
 import type { PageProps } from "../App";
 import { Row, Section } from "../ui";
+import { BenchmarkDialog } from "./Benchmark";
 
 const labels: Record<TestingState["phase"], string> = {
   idle: "Ready for a test", recording: "Listening", recognizing: "Recognizing speech",
@@ -202,6 +203,7 @@ export function TestingPage({ s, phase, go, ov, settingsSaving, toast }: PagePro
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [tableName, setTableName] = useState("");
+  const [benchmarkOpen, setBenchmarkOpen] = useState(false);
   const pending = useRef(false);
   const mounted = useRef(false);
   const accept = (next: TestingState) => {
@@ -247,6 +249,7 @@ export function TestingPage({ s, phase, go, ov, settingsSaving, toast }: PagePro
     finally { pending.current = false; if (mounted.current) setBusy(false); }
   };
   const active = !!state && state.phase !== "idle";
+  const batchActive = !!state?.benchmark && !state.benchmark.finished;
   const ordinaryBusy = ["recording", "transcribing", "inserting"].includes(phase);
   const config = state?.active?.config ?? s;
   const savedTables = state?.savedTables ?? [];
@@ -256,6 +259,8 @@ export function TestingPage({ s, phase, go, ov, settingsSaving, toast }: PagePro
 
   return <div className="testing-page">
     <h1>Testing</h1>
+    <button className="btn" disabled={!state || (!state.benchmark && ![...state.results, ...state.savedTables.flatMap((t) => t.results)].some((r) => r.canReplay))} onClick={() => setBenchmarkOpen(true)}>Compare provider models</button>
+    {benchmarkOpen && state && <BenchmarkDialog state={state} blocked={locked || ordinaryBusy || settingsSaving} close={() => setBenchmarkOpen(false)} />}
     <p className="lead">Compare models, settings and step timings on the same recording. Current results stay in memory; Save table keeps transcripts, configuration and timings encrypted on this computer. Audio is never saved to disk.</p>
     <Section title="Record a comparison">
       <div className="row column">
@@ -277,7 +282,7 @@ export function TestingPage({ s, phase, go, ov, settingsSaving, toast }: PagePro
         </>}
         <div className="note">Tests never paste, type into other windows, or change the clipboard, even when automatic paste is enabled.</div>
       </div>
-      <div className="row column"><details className="testing-config"><summary>{active ? "This run's captured selection" : "Selection for the next run"}</summary><Selection config={config} /></details></div>
+      <div className="row column">{batchActive ? <p className="note">Provider comparison in progress. Open Compare provider models for the upload plan, progress and transcripts. Engine and Cleanup selections below are not used by this batch.</p> : <details className="testing-config"><summary>{active ? "This run's captured selection" : "Selection for the next run"}</summary><Selection config={config} /></details>}</div>
       <div className="row recorder-actions testing-actions">
         <button className="btn" onClick={() => go("engine")}>Configure recognition</button>
         <button className="btn" onClick={() => go("cleanup")}>Configure cleanup</button>

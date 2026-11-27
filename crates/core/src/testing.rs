@@ -334,6 +334,7 @@ pub enum Phase { #[default] Idle, Recording, Recognizing, Cleaning, Cancelling }
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    pub benchmark: Option<crate::benchmark::Run>,
     pub revision: u64,
     pub phase: Phase,
     pub active: Option<Result>,
@@ -357,7 +358,7 @@ pub struct Session {
 impl Session {
     /// UI snapshots do not retain even shared audio buffers.
     pub fn snapshot(&self) -> Self {
-        let mut snapshot = Self { revision: self.revision, phase: self.phase, active: self.active.clone(), results: self.results.clone(),
+        let mut snapshot = Self { benchmark: self.benchmark.clone(), revision: self.revision, phase: self.phase, active: self.active.clone(), results: self.results.clone(),
             saved_tables: self.saved_tables.clone(), table_busy: self.table_busy, table_storage_error: self.table_storage_error.clone(),
             table_storage_path: self.table_storage_path.clone(),
             audio_bytes: self.audio_bytes, recording_count: self.recording_count, next_test_id: self.next_test_id,
@@ -454,6 +455,14 @@ impl Session {
         Ok(())
     }
 
+    pub fn clear_benchmark(&mut self) -> std::result::Result<(), String> {
+        self.ensure_idle()?;
+        if self.benchmark.as_ref().is_some_and(|run| !run.finished) { return Err("Finish or cancel the active comparison first".into()); }
+        self.benchmark = None;
+        self.revision += 1;
+        Ok(())
+    }
+
     pub fn prepare_tables(&mut self, change: TableChange) -> std::result::Result<TableTransaction, String> {
         self.ensure_idle()?;
         if !matches!(change, TableChange::Reload) {
@@ -509,6 +518,36 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_benchmark_is_idle_only_and_removes_transcripts_from_snapshots() {
+        use crate::benchmark::{self, Plan, Run, Target};
+        let target = Target { id: "groq".into(), name: "Groq".into(), provider: "groq".into(),
+            base_url: crate::providers::GROQ.base_url.into(), connection: None };
+        let mut run = Run::new(Plan { id: "plan".into(), source_test_id: 1, audio_ms: 1000, audio_bytes: 4,
+            jobs: benchmark::jobs(&target, None, &[]).unwrap(), notices: vec![] });
+        run.rows[0].transcript = "Private batch transcript".into();
+        let mut session = loaded();
+        add(&mut session, Some(audio(4)));
+        session.benchmark = Some(run);
+        assert!(session.clear_benchmark().is_err(), "an unfinished run must not be cleared");
+        session.benchmark.as_mut().unwrap().finished = true;
+        session.begin(Result::new(2, 0, &Settings::default())).unwrap();
+        assert!(session.clear_benchmark().is_err());
+        session.cancel();
+        assert!(session.clear_benchmark().is_err());
+        session.settled();
+        session.table_busy = true;
+        assert!(session.clear_benchmark().is_err());
+        session.table_busy = false;
+        let revision = session.revision;
+        session.clear_benchmark().unwrap();
+        assert!(session.benchmark.is_none());
+        assert_eq!(session.revision, revision + 1);
+        assert_eq!(session.results.len(), 1);
+        assert_eq!(session.audio_bytes, 4);
+        assert!(!serde_json::to_string(&session.snapshot()).unwrap().contains("Private batch transcript"));
+    }
 
     #[test]
     fn missing_archive_is_only_empty_without_known_saved_history() {
