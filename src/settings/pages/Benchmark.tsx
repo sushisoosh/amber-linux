@@ -76,7 +76,7 @@ export function BenchmarkDialog({ state, blocked, close }: { state: TestingState
   const pending = useRef(false);
   const [targets, setTargets] = useState<BenchmarkTarget[]>([]);
   const samples = [...state.results, ...state.savedTables.flatMap((t) => t.results)].filter((r) => r.canReplay);
-  const [sample, setSample] = useState(samples[0]?.id ?? 0);
+  const [sample, setSample] = useState(samples.find((r) => state.campaign?.recordingId != null && r.recordingId === state.campaign.recordingId)?.id ?? samples[0]?.id ?? 0);
   const [mode, setMode] = useState("one");
   const [targetId, setTargetId] = useState("");
   const [manual, setManual] = useState<Record<string, string>>({});
@@ -86,6 +86,9 @@ export function BenchmarkDialog({ state, blocked, close }: { state: TestingState
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [acknowledgeSample, setAcknowledgeSample] = useState(false);
+  const campaign = state.campaign;
+  const differentSample = !!campaign?.entries.length && (campaign.recordingId == null || campaign.recordingId !== samples.find((r) => r.id === sample)?.recordingId);
   const active = state.phase !== "idle";
   const disabled = busy || active || blocked;
   const selected = mode === "all" ? targets : targets.filter((t) => t.id === targetId);
@@ -106,21 +109,58 @@ export function BenchmarkDialog({ state, blocked, close }: { state: TestingState
   };
   return <dialog ref={dialog} className="benchmark-dialog" aria-labelledby="benchmark-title" onCancel={close}>
     <div className="comparison-toolbar"><h1 id="benchmark-title">Compare provider models</h1><button className="btn" onClick={close}>Close</button></div>
-    <p>Use one retained recording for every model. Opening this popup does not discover models or run inference. Closing retains results until you clear them, start a new batch or exit the app, and does not cancel a running batch.</p>
+    <p>Use one retained recording for every batch. Opening this popup never discovers models or runs inference. Queue, statuses and timings are saved encrypted; audio and transcripts are not saved with progress. Current batch transcripts last until cleared, replaced or app exit. Closing does not cancel a batch.</p>
+    <p className="note">Discovery is bounded, includes only known audio-compatible candidates, and may be truncated. The saved queue is limited to 4096 models, not a guarantee of the entire remote catalog. Refresh merges candidates without resetting progress. Estimates apply only to the reviewed batch.</p>
+    {state.campaignStorageError && <p className="note error" role="alert">Progress storage failed: {state.campaignStorageError}. Progress is not confirmed saved; requests stop on save failure.</p>}
+    {campaign && <section>
+      <h2>Saved progress</h2>
+      <p>{campaign.entries.length} total / {campaign.entries.filter((e) => e.status !== "queued").length} tried or interrupted / {campaign.entries.filter((e) => e.status === "queued").length} remaining / {state.benchmark?.rows.length ?? 0} current batch</p>
+      <p>Sample group {campaign.sampleGroup}. Running entries restored after an interruption have uncertain outcomes and require explicit retry. Failed and cancelled attempts are not selected by Next 64.</p>
+      <p>Unavailable endpoints and changed credentials are skipped, not completed. Next 64 reports the skipped count. Replaced keys cannot reuse previous-account progress: reset only that target below, then build its catalog and confirm a new plan. Other targets keep their progress.</p>
+      <details><summary>Reset an individual target</summary>{campaign.entries.map((entry, index, entries) => {
+        const target = entry.job.target;
+        if (entries.slice(0, index).some((e) => e.job.target.id === target.id && e.job.target.provider === target.provider && e.job.target.baseUrl === target.baseUrl)) return null;
+        return <button className="btn danger" key={index} disabled={disabled} onClick={() => {
+          if (window.confirm(`Clear all saved model progress for ${target.name} at ${target.baseUrl}? Rebuild its catalog to use a replacement credential. Other targets are preserved.`)) void act(async () => {
+            await invoke("reset_benchmark_target", { entryIndex: index }); invalidate();
+          });
+        }}>Reset {target.name} / {target.baseUrl}</button>;
+      })}</details>
+      <button className="btn" disabled={disabled || !sample || (differentSample && !acknowledgeSample)} onClick={() => void act(async () => {
+        invalidate();
+        const next = await invoke<BenchmarkPlan>("next_benchmark_batch", { sourceTestId: sample, acknowledgeSample, retry: false });
+        setPlan(next); setSelectedJobs(next.jobs.map((_, i) => i)); setAcknowledgeSample(false);
+      })}>Next 64 pending models</button>
+      <button className="btn" disabled={disabled || !sample || (differentSample && !acknowledgeSample)} onClick={() => void act(async () => {
+        invalidate();
+        const next = await invoke<BenchmarkPlan>("next_benchmark_batch", { sourceTestId: sample, acknowledgeSample, retry: true });
+        setPlan(next); setSelectedJobs(next.jobs.map((_, i) => i)); setAcknowledgeSample(false);
+      })}>Review retry of up to 64 failed / interrupted models</button>
+      <details><summary>Cumulative statuses and timings (separate sample groups are not comparable)</summary>
+        <div className="comparison-scroll"><table className="comparison-table"><thead><tr><th>Provider / model</th><th>Status</th><th>Sample group</th><th>Wall time</th></tr></thead>
+          <tbody>{campaign.entries.map((e, i) => <tr key={i}><td>{e.job.target.name} / {e.job.model}<small>{e.job.target.baseUrl}</small></td><td>{e.status === "running" ? "attempted / outcome uncertain" : e.status === "queued" ? "pending" : e.status}</td><td>{e.sampleGroup || "Not tried"}</td><td>{e.ms === null ? "N/A" : `${e.ms} ms`}</td></tr>)}</tbody>
+        </table></div>
+      </details>
+    </section>}
+    {(campaign || state.campaignStorageError) && <button className="btn danger" disabled={disabled} onClick={() => {
+      if (window.confirm("Permanently clear the encrypted model queue and progress? This starts a new comparison.")) void act(async () => { await invoke("clear_benchmark_campaign"); invalidate(); setAcknowledgeSample(false); });
+    }}>Clear saved progress / new comparison</button>}
     <fieldset disabled={disabled}>
-      <label>Sample recording<select value={sample} onChange={(e) => { setSample(Number(e.target.value)); invalidate(); }}>
+      <label>Sample recording<select value={sample} onChange={(e) => { setSample(Number(e.target.value)); setAcknowledgeSample(false); invalidate(); }}>
         {samples.map((r) => <option key={r.id} value={r.id}>Test #{r.id} / {(r.preparedAudioMs / 1000).toFixed(2)} s{r.interrupted ? " / interrupted" : ""}</option>)}
       </select></label>
+      {differentSample && <label><input type="checkbox" checked={acknowledgeSample} onChange={(e) => { setAcknowledgeSample(e.target.checked); invalidate(); }} /> Original sample changed or unavailable. I acknowledge a separate sample group, not a same-audio comparison with prior results. Keep processed models excluded.</label>}
       <label>Comparison scope<select value={mode} onChange={(e) => { setMode(e.target.value); invalidate(); }}><option value="one">One provider / credential</option><option value="all">All configured credentials / providers</option></select></label>
       {mode === "one" && <label>Provider / credential<select value={targetId} onChange={(e) => { setTargetId(e.target.value); invalidate(); }}>{targets.map((t) => <option key={t.id} value={t.id}>{t.name} / {t.baseUrl}</option>)}</select></label>}
       <p className="note">Includes saved connections and provider keys for configured endpoints. Unsupported transports (including Anthropic) are excluded. Only known speech presets and catalog-classified audio models are included automatically, not every text model. Unbound keys and endpoints without configured keys are not included.</p>
       {selected.map((target) => <label key={target.id}>Manual audio model IDs for {target.name} (optional, comma-separated)<input value={manual[target.id] ?? ""} maxLength={12800} onChange={(e) => { setManual({ ...manual, [target.id]: e.target.value }); invalidate(); }} /><small>{target.baseUrl}. Use only models documented for this adapter's audio API.</small></label>)}
       <label><input type="checkbox" checked={discover} onChange={(e) => { setDiscover(e.target.checked); invalidate(); }} /> Fetch compatible models from catalogs when building the plan (metadata GETs only, no audio).</label>
-      <button className="btn" disabled={!sample || !selected.length} onClick={() => void act(async () => {
+      <button className="btn" disabled={!sample || !selected.length || (differentSample && !acknowledgeSample)} onClick={() => void act(async () => {
         invalidate();
-        const next = await invoke<BenchmarkPlan>("plan_benchmark", { sourceTestId: sample, discover,
+        const next = await invoke<BenchmarkPlan>("plan_benchmark", { sourceTestId: sample, discover, ...(acknowledgeSample ? { acknowledgeSample: true } : {}),
           selections: selected.map((t) => ({ targetId: t.id, manualModels: (manual[t.id] ?? "").split(",").map((m) => m.trim()).filter(Boolean) })) });
         setPlan(next);
+        setAcknowledgeSample(false);
         setSelectedJobs(next.jobs.length <= 64 ? next.jobs.map((_, i) => i) : []);
       })}>Build upload plan</button>
     </fieldset>

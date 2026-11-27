@@ -259,7 +259,7 @@ export function TestingPage({ s, phase, go, ov, settingsSaving, toast }: PagePro
 
   return <div className="testing-page">
     <h1>Testing</h1>
-    <button className="btn" disabled={!state || (!state.benchmark && ![...state.results, ...state.savedTables.flatMap((t) => t.results)].some((r) => r.canReplay))} onClick={() => setBenchmarkOpen(true)}>Compare provider models</button>
+    <button className="btn" disabled={!state || (!state.campaign && !state.campaignStorageError && !state.benchmark && ![...state.results, ...state.savedTables.flatMap((t) => t.results)].some((r) => r.canReplay))} onClick={() => setBenchmarkOpen(true)}>Compare provider models</button>
     {benchmarkOpen && state && <BenchmarkDialog state={state} blocked={locked || ordinaryBusy || settingsSaving} close={() => setBenchmarkOpen(false)} />}
     <p className="lead">Compare models, settings and step timings on the same recording. Current results stay in memory; Save table keeps transcripts, configuration and timings encrypted on this computer. Audio is never saved to disk.</p>
     <Section title="Record a comparison">

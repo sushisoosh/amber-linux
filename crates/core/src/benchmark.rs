@@ -7,9 +7,156 @@ use crate::{connections::{Capability, Connection, Discovery}, engine::{Cancellat
 pub const JOB_LIMIT: usize = 64;
 pub const CANDIDATE_LIMIT: usize = 4096;
 
-/// Private, per-plan credential identity. Never serialize or log these fingerprints.
-/// The random plan ID salts them; pending plans retain no plaintext credentials.
-#[derive(Clone)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Campaign {
+    pub entries: Vec<Progress>,
+    pub sample_group: u64,
+    // Restored runtime IDs never grant authority to reuse a recording.
+    #[serde(skip_deserializing)]
+    pub source_test_id: Option<u64>,
+    #[serde(skip_deserializing)]
+    pub recording_id: Option<u64>,
+    #[serde(skip)]
+    sample_session: Option<String>,
+    #[serde(skip)]
+    credentials: Option<CredentialBindings>,
+}
+
+// Only this disk envelope includes credential fingerprints. Campaign serialization is IPC-safe.
+#[derive(Serialize, Deserialize)]
+struct CampaignArchive {
+    #[serde(flatten)]
+    campaign: Campaign,
+    #[serde(default)]
+    credentials: Option<CredentialBindings>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub job: Job,
+    pub status: Status,
+    pub sample_group: u64,
+    pub ms: Option<u64>,
+    pub real_time_factor: Option<f64>,
+}
+
+fn same_job(a: &Job, b: &Job) -> bool {
+    a.model == b.model && same_target(&a.target, &b.target)
+}
+
+pub fn same_target(a: &Target, b: &Target) -> bool {
+    a.id == b.id && a.provider == b.provider && a.base_url == b.base_url
+}
+
+fn credential_id(target: &Target) -> String {
+    serde_json::to_string(&(&target.id, &target.provider, &target.base_url)).unwrap()
+}
+
+impl Campaign {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > 8 * 1024 * 1024 { return Err("Saved progress exceeds the storage limit".into()); }
+        let archive: CampaignArchive = serde_json::from_slice(bytes).map_err(|_| "Saved progress is invalid")?;
+        let mut campaign = archive.campaign;
+        campaign.credentials = archive.credentials;
+        if campaign.entries.len() > CANDIDATE_LIMIT { return Err("Saved progress has too many candidates".into()); }
+        Ok(campaign)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&CampaignArchive { campaign: self.clone(), credentials: self.credentials.clone() })
+            .map_err(|_| "Cannot encode saved progress".into())
+    }
+
+    pub fn bind_sample(&mut self, source: u64, recording: u64, session: &str, acknowledge: bool) -> Result<(), String> {
+        if self.recording_id == Some(recording) && self.sample_session.as_deref() == Some(session) {
+            self.source_test_id = Some(source);
+            return Ok(());
+        }
+        if !self.entries.is_empty() && !acknowledge {
+            return Err("Original sample unavailable or changed. Explicitly acknowledge a separate sample group or clear saved progress.".into());
+        }
+        self.sample_group += 1;
+        self.source_test_id = Some(source);
+        self.recording_id = Some(recording);
+        self.sample_session = Some(session.into());
+        Ok(())
+    }
+
+    /// Existing entries without a binding (including older archives) fail closed.
+    pub fn bind_credential(&mut self, target: &Target, key: &str) -> bool {
+        let id = credential_id(target);
+        if self.entries.iter().any(|e| same_target(&e.job.target, target)) {
+            return self.credentials.as_ref().is_some_and(|c| c.check(&id, Some(key)).is_ok());
+        }
+        let credentials = self.credentials.get_or_insert_with(|| CredentialBindings::new(&crate::api::new_key()));
+        credentials.bind(&id, key);
+        true
+    }
+
+    pub fn reset_target(&mut self, index: usize) -> Result<(), String> {
+        let target = self.entries.get(index).ok_or("Unknown campaign target")?.job.target.clone();
+        self.entries.retain(|e| !same_target(&e.job.target, &target));
+        if let Some(credentials) = &mut self.credentials { credentials.fingerprints.remove(&credential_id(&target)); }
+        Ok(())
+    }
+
+    pub fn merge(&mut self, jobs: &[Job]) -> Result<(), String> {
+        let mut next = self.entries.clone();
+        for job in jobs {
+            if !next.iter().any(|e| same_job(&e.job, job)) {
+                let mut job = job.clone(); job.estimate = None;
+                next.push(Progress { job, status: Status::Queued, sample_group: 0, ms: None, real_time_factor: None });
+            }
+        }
+        if next.len() > CANDIDATE_LIMIT { return Err("Saved queue limit is 4096 candidates; clear progress to start another campaign".into()); }
+        self.entries = next;
+        Ok(())
+    }
+
+    pub fn candidates(&self, retry: bool) -> Vec<Job> {
+        self.available_candidates(retry, &self.entries.iter().map(|e| e.job.target.clone()).collect::<Vec<_>>()).0
+    }
+
+    pub fn available_candidates(&self, retry: bool, available: &[Target]) -> (Vec<Job>, usize) {
+        let mut skipped = 0;
+        let mut jobs = Vec::new();
+        for entry in self.entries.iter().filter(|e| if retry { matches!(e.status, Status::Error | Status::Cancelled | Status::Running) }
+            else { e.status == Status::Queued }) {
+            if !available.iter().any(|t| same_target(t, &entry.job.target)) { skipped += 1; }
+            else if jobs.len() < JOB_LIMIT { jobs.push(entry.job.clone()); }
+        }
+        (jobs, skipped)
+    }
+
+    pub fn observe(&mut self, run: &Run) {
+        for row in &run.rows {
+            if matches!(row.status, Status::Queued | Status::Running) || (row.status == Status::Cancelled && row.ms.is_none()) { continue; }
+            if let Some(entry) = self.entries.iter_mut().find(|e| same_job(&e.job, &row.job)) {
+                entry.status = row.status.clone();
+                entry.sample_group = self.sample_group;
+                entry.ms = row.ms;
+                entry.real_time_factor = row.real_time_factor;
+            }
+        }
+    }
+
+    /// Persist this before entering the adapter; a crash then has an uncertain outcome,
+    /// never permission to repeat a potentially billable request automatically.
+    pub fn begin_attempt(&mut self, job: &Job) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| same_job(&e.job, job)) {
+            entry.status = Status::Running;
+            entry.sample_group = self.sample_group;
+            entry.ms = None;
+            entry.real_time_factor = None;
+        }
+    }
+}
+
+/// Private salted credential identity. Never expose through IPC or logs.
+/// Only CampaignArchive persists these bindings, inside encrypted storage.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CredentialBindings {
     plan_id: String,
     fingerprints: HashMap<String, [u8; 32]>,
@@ -139,7 +286,7 @@ impl Plan {
     }
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Status { Queued, Running, Success, Error, Cancelled }
 
@@ -214,6 +361,127 @@ mod tests {
         microphone: None, microphone_fallback: false, interrupted: false } }
     fn plan() -> Plan { Plan { id: "plan".into(), source_test_id: 1, audio_ms: 1000, audio_bytes: 3,
         jobs: jobs(&target("groq"), None, &[]).unwrap(), notices: vec![] } }
+    #[test]
+    fn unavailable_targets_do_not_consume_batch_slots_or_change_progress() {
+        let missing = target("openrouter");
+        let mut available = missing.clone(); available.id = "other-account".into();
+        let mut moved = missing.clone(); moved.base_url = "https://moved.example/v1".into();
+        let models = (0..137).map(|i| format!("model-{i:03}")).collect::<Vec<_>>();
+        let mut campaign = Campaign::default();
+        campaign.merge(&jobs(&missing, None, &models).unwrap()).unwrap();
+        campaign.merge(&jobs(&available, None, &models).unwrap()).unwrap();
+        for retry in [false, true] {
+            for entry in &mut campaign.entries { entry.status = if retry { Status::Error } else { Status::Queued }; }
+            let before = serde_json::to_value(&campaign).unwrap();
+            let (batch, skipped) = campaign.available_candidates(retry, &[moved.clone(), available.clone()]);
+            assert_eq!(batch.len(), 64); assert_eq!(skipped, 137);
+            assert!(batch.iter().all(|j| j.target.id == available.id));
+            assert_eq!(serde_json::to_value(&campaign).unwrap(), before);
+            let (empty, skipped) = campaign.available_candidates(retry, &[]);
+            assert!(empty.is_empty()); assert_eq!(skipped, 274);
+        }
+    }
+
+    #[test]
+    fn credential_replacement_requires_target_reset_and_fingerprints_stay_disk_only() {
+        let a = target("groq"); let mut b = a.clone(); b.id = "other-account".into();
+        let mut campaign = Campaign::default();
+        assert!(campaign.bind_credential(&a, "account-A-private-key"));
+        assert!(campaign.bind_credential(&b, "other-private-key"));
+        campaign.merge(&jobs(&a, None, &[]).unwrap()).unwrap();
+        campaign.merge(&jobs(&b, None, &[]).unwrap()).unwrap();
+        campaign.entries[0].status = Status::Success;
+        let bytes = campaign.to_bytes().unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("private-key"));
+        let mut recovered = Campaign::from_bytes(&bytes).unwrap();
+        assert!(recovered.bind_credential(&a, "account-A-private-key"));
+        assert!(!recovered.bind_credential(&a, "account-B-private-key"));
+        assert!(recovered.bind_credential(&b, "other-private-key"));
+        let (next, skipped) = recovered.available_candidates(false, &[b.clone()]);
+        assert_eq!(next.len(), 2); assert_eq!(skipped, 1);
+        let ui = serde_json::to_string(&recovered).unwrap();
+        for forbidden in ["credentials", "fingerprints", "plan_id", "private-key"] { assert!(!ui.contains(forbidden)); }
+        let mut session = crate::testing::Session::default(); session.campaign = Some(recovered.clone());
+        assert!(!serde_json::to_string(&session.snapshot()).unwrap().contains("fingerprints"));
+        recovered.reset_target(0).unwrap();
+        assert!(recovered.entries.iter().all(|e| e.job.target.id == b.id));
+        assert!(recovered.bind_credential(&a, "account-B-private-key"));
+        recovered.merge(&jobs(&a, None, &[]).unwrap()).unwrap();
+        assert!(recovered.entries.iter().filter(|e| e.job.target.id == a.id).all(|e| e.status == Status::Queued));
+        // Older saved progress must not silently become progress for today's key.
+        let mut legacy = Campaign::from_bytes(ui.as_bytes()).unwrap();
+        assert!(!legacy.bind_credential(&a, "account-A-private-key"));
+    }
+
+    #[test]
+    fn sample_binding_uses_recording_and_process_identity_not_result_id() {
+        let mut campaign = Campaign::default();
+        campaign.bind_sample(7, 3, "process-one", false).unwrap();
+        campaign.merge(&plan().jobs).unwrap();
+        campaign.bind_sample(9, 3, "process-one", false).unwrap();
+        assert_eq!(campaign.sample_group, 1); assert_eq!(campaign.source_test_id, Some(9));
+        assert!(campaign.bind_sample(9, 4, "process-one", false).is_err());
+        assert!(campaign.bind_sample(9, 3, "process-two", false).is_err());
+        let mut restored = Campaign::from_bytes(&campaign.to_bytes().unwrap()).unwrap();
+        assert_eq!(restored.recording_id, None);
+        assert!(restored.bind_sample(9, 3, "process-one", false).is_err());
+    }
+    #[test]
+    fn campaign_batches_merge_and_restart_without_duplicate_requests_or_audio_authority() {
+        let candidates = jobs(&target("openrouter"), None, &(0..137).map(|i| format!("model-{i:03}")).collect::<Vec<_>>()).unwrap();
+        let mut campaign = Campaign::default();
+        campaign.bind_sample(1, 1, "session", false).unwrap(); campaign.merge(&candidates).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for count in [64, 64, 9] {
+            let mut p = plan(); p.jobs = campaign.candidates(false); assert_eq!(p.jobs.len(), count);
+            let mut run = Run::new(p);
+            run.execute(&audio(), &CancellationToken::default(), |job, bytes, _| {
+                assert_eq!(bytes, &audio().wav); assert!(seen.insert(job.model.clone())); Ok("private transcript".into())
+            }, |run| campaign.observe(run));
+            campaign.merge(&candidates).unwrap();
+        }
+        assert_eq!(seen.len(), 137); assert!(campaign.candidates(false).is_empty()); assert!(campaign.candidates(true).is_empty());
+        let bytes = campaign.to_bytes().unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("private transcript"));
+        let mut restored = Campaign::from_bytes(&bytes).unwrap();
+        assert_eq!(restored.source_test_id, None); assert!(restored.bind_sample(1, 1, "new-session", false).is_err());
+        restored.bind_sample(1, 1, "new-session", true).unwrap(); assert_eq!(restored.sample_group, 2);
+        assert!(restored.candidates(false).is_empty());
+        let mut new = candidates[0].clone(); new.target.base_url = "https://different.example/v1".into();
+        restored.merge(&[new.clone()]).unwrap(); assert_eq!(restored.candidates(false)[0].target.base_url, new.target.base_url);
+        new.target.id = "other-account".into(); restored.merge(&[new]).unwrap(); assert_eq!(restored.candidates(false).len(), 2);
+    }
+
+    #[test]
+    fn campaign_cancellation_failures_and_interrupted_attempts_require_explicit_retry() {
+        let mut campaign = Campaign::default(); campaign.bind_sample(1, 1, "session", false).unwrap(); campaign.merge(&plan().jobs).unwrap();
+        let mut run = Run::new(plan()); let cancel = CancellationToken::default();
+        run.execute(&audio(), &cancel, |_, _, token| { token.cancel(); Err("private failure".into()) }, |run| campaign.observe(run));
+        assert_eq!(campaign.entries[0].status, Status::Cancelled);
+        assert_eq!(campaign.entries[1].status, Status::Queued);
+        assert_eq!(campaign.candidates(false).len(), 1); assert_eq!(campaign.candidates(true).len(), 1);
+        let mut retry = plan(); retry.jobs = campaign.candidates(true);
+        Run::new(retry).execute(&audio(), &CancellationToken::default(), |_, _, _| Err("safe failure".into()), |run| campaign.observe(run));
+        assert_eq!(campaign.entries[0].status, Status::Error);
+        let attempted = campaign.entries[0].job.clone(); campaign.begin_attempt(&attempted);
+        let restored = Campaign::from_bytes(&campaign.to_bytes().unwrap()).unwrap();
+        assert_eq!(restored.candidates(false).len(), 1); assert_eq!(restored.candidates(true).len(), 1);
+        let mut cancelled = Run::new(plan()); let token = CancellationToken::default(); token.cancel();
+        cancelled.execute(&audio(), &token, |_, _, _| panic!("unstarted request"), |_| {});
+        let mut pending = Campaign::default(); pending.merge(&plan().jobs).unwrap(); pending.observe(&cancelled);
+        assert_eq!(pending.candidates(false).len(), 2);
+        let mut stopped_before_adapter = Run::new(plan()); let token = CancellationToken::default();
+        stopped_before_adapter.execute(&audio(), &token, |_, _, _| panic!("storage failure must prevent upload"), |run| {
+            pending.observe(run); token.cancel();
+        });
+        assert_eq!(pending.candidates(false).len(), 2);
+        let mut failed_retry = Run::new(plan());
+        let previous = restored.entries[0].status.clone();
+        let mut restored = restored;
+        failed_retry.execute(&audio(), &token, |_, _, _| panic!("cancelled retry ran"), |run| restored.observe(run));
+        assert_eq!(restored.entries[0].status, previous, "unstarted retry must not reset previous attempts to pending");
+        assert!(Campaign::from_bytes(b"invalid").is_err());
+    }
     #[test]
     fn credentials_bind_discovery_and_execution_without_exposing_keys_or_fingerprints() {
         let plan = plan();

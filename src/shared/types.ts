@@ -396,6 +396,8 @@ export interface SavedTestTable {
 }
 
 export interface TestingState {
+  campaign?: { entries: { job: BenchmarkJob; status: "queued" | "running" | "success" | "error" | "cancelled"; sampleGroup: number; ms: number | null; realTimeFactor: number | null }[]; sampleGroup: number; sourceTestId: number | null; recordingId: number | null } | null;
+  campaignStorageError?: string | null;
   benchmark?: BenchmarkRun | null;
   revision: number;
   phase: TestPhase;

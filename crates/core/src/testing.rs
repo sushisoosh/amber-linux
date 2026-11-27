@@ -334,6 +334,8 @@ pub enum Phase { #[default] Idle, Recording, Recognizing, Cleaning, Cancelling }
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    pub campaign: Option<crate::benchmark::Campaign>,
+    pub campaign_storage_error: Option<String>,
     pub benchmark: Option<crate::benchmark::Run>,
     pub revision: u64,
     pub phase: Phase,
@@ -358,7 +360,7 @@ pub struct Session {
 impl Session {
     /// UI snapshots do not retain even shared audio buffers.
     pub fn snapshot(&self) -> Self {
-        let mut snapshot = Self { benchmark: self.benchmark.clone(), revision: self.revision, phase: self.phase, active: self.active.clone(), results: self.results.clone(),
+        let mut snapshot = Self { campaign: self.campaign.clone(), campaign_storage_error: self.campaign_storage_error.clone(), benchmark: self.benchmark.clone(), revision: self.revision, phase: self.phase, active: self.active.clone(), results: self.results.clone(),
             saved_tables: self.saved_tables.clone(), table_busy: self.table_busy, table_storage_error: self.table_storage_error.clone(),
             table_storage_path: self.table_storage_path.clone(),
             audio_bytes: self.audio_bytes, recording_count: self.recording_count, next_test_id: self.next_test_id,
@@ -994,6 +996,8 @@ mod tests {
         let first = add(&mut session, Some(original.clone()));
         save(&mut session, "First");
         let (recording_id, shared) = session.recording(first).unwrap();
+        let mut campaign = crate::benchmark::Campaign::default();
+        campaign.bind_sample(first, recording_id, "process", false).unwrap();
         let id = session.allocate_test_id().unwrap();
         let mut replay = Result::new(id, 999, &Settings::default());
         replay.recording_id = Some(recording_id);
@@ -1009,6 +1013,8 @@ mod tests {
         delete(&mut session, 1);
         assert!(session.recording(first).is_none());
         assert!(Arc::ptr_eq(&session.recording(id).unwrap().1, &original));
+        campaign.bind_sample(id, session.recording(id).unwrap().0, "process", false).unwrap();
+        assert_eq!(campaign.sample_group, 1, "deleting the original result does not change a replay's sample");
         let snapshot = session.snapshot();
         assert!(snapshot.recordings.is_empty());
         assert_eq!(Arc::strong_count(&original), 2, "snapshots never retain shared audio");

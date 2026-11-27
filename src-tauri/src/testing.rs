@@ -20,19 +20,49 @@ struct Inner {
     stop: Option<mpsc::Sender<()>>,
     benchmark_plan: Option<(amber_core::benchmark::Plan, amber_core::benchmark::CredentialBindings)>,
     benchmark_revision: u64,
+    campaign_loaded: bool,
 }
 
-pub struct Testing(Mutex<Inner>, PathBuf);
+pub struct Testing(Mutex<Inner>, PathBuf, String);
 
 impl Testing {
     pub fn new(path: PathBuf) -> Self {
         crate::secrets::register(&path);
+        crate::secrets::register(&path.with_file_name("benchmark-progress.enc"));
         let mut inner = Inner::default();
         inner.session.table_storage_path = Some(path.to_string_lossy().into_owned());
-        Self(Mutex::new(inner), path)
+        Self(Mutex::new(inner), path, amber_core::api::new_key())
     }
 
     pub fn snapshot(&self) -> Session { self.0.lock().unwrap().session.snapshot() }
+
+    fn campaign_path(&self) -> PathBuf { self.1.with_file_name("benchmark-progress.enc") }
+
+    fn load_campaign(&self, inner: &mut Inner) -> Result<(), String> {
+        if inner.campaign_loaded { return Ok(()); }
+        let result = crate::secrets::read_encrypted_bounded(&self.campaign_path(), b"benchmark-progress")
+            .and_then(|plain| plain.map(|plain| {
+                #[cfg(target_os = "linux")]
+                let plain = zeroize::Zeroizing::new(plain);
+                amber_core::benchmark::Campaign::from_bytes(&plain)
+            }).transpose());
+        match result {
+            Ok(campaign) => { inner.session.campaign = campaign; inner.campaign_loaded = true; inner.session.campaign_storage_error = None; Ok(()) }
+            Err(error) => { inner.session.campaign_storage_error = Some(error.clone()); Err(error) }
+        }
+    }
+
+    fn save_campaign(&self, inner: &mut Inner) -> Result<(), String> {
+        let result = (|| {
+            let plain = inner.session.campaign.clone().unwrap_or_default().to_bytes()?;
+            #[cfg(target_os = "linux")]
+            let plain = zeroize::Zeroizing::new(plain);
+            if plain.len() > 8 * 1024 * 1024 { return Err("Saved progress exceeds the storage limit".into()); }
+            crate::secrets::write_encrypted(&self.campaign_path(), &plain, b"benchmark-progress")
+        })();
+        inner.session.campaign_storage_error = result.as_ref().err().cloned();
+        result
+    }
 
     fn clear_benchmark(&self) -> Result<Session, String> {
         let mut inner = self.0.lock().unwrap();
@@ -99,6 +129,11 @@ pub async fn change_tables(app: AppHandle, change: TableChange) -> Result<(), St
 }
 
 pub fn load_at_start(app: &AppHandle) -> Result<(), String> {
+    {
+        let core = app.state::<Core>();
+        let mut inner = core.testing.0.lock().unwrap();
+        let _ = core.testing.load_campaign(&mut inner);
+    }
     // Reserve the initial load before any window can start a test, not when the task runs.
     let (transaction, snapshot) = app.state::<Core>().testing.prepare(TableChange::Reload)?;
     emit(app, snapshot);
@@ -173,7 +208,7 @@ pub fn clear_benchmark_results(app: AppHandle) -> Result<(), String> {
 pub struct BenchmarkSelection { target_id: String, manual_models: Vec<String> }
 
 #[tauri::command]
-pub async fn plan_benchmark(app: AppHandle, source_test_id: u64, selections: Vec<BenchmarkSelection>, discover: bool) -> Result<amber_core::benchmark::Plan, String> {
+pub async fn plan_benchmark(app: AppHandle, source_test_id: u64, selections: Vec<BenchmarkSelection>, discover: bool, acknowledge_sample: Option<bool>) -> Result<amber_core::benchmark::Plan, String> {
     if selections.is_empty() || selections.len() > 80 || selections.iter().any(|s| s.manual_models.len() > 64) {
         return Err("Select 1-80 configured credentials and at most 64 models per credential".into());
     }
@@ -231,11 +266,104 @@ pub async fn plan_benchmark(app: AppHandle, source_test_id: u64, selections: Vec
         let mut inner = core.testing.0.lock().unwrap();
         inner.session.ensure_idle()?;
         if inner.benchmark_revision != revision { return Err("This plan was cleared or superseded. Build a new plan.".into()); }
-        let audio = inner.session.recording(source_test_id).ok_or("This sample expired. Record another test.")?.1;
+        let (recording_id, audio) = inner.session.recording(source_test_id).ok_or("This sample expired. Record another test.")?;
         for job in &mut plan.jobs { job.estimate = benchmark::estimate(job, &audio.wav); }
+        core.testing.load_campaign(&mut inner)?;
+        let mut campaign = inner.session.campaign.clone().unwrap_or_default();
+        campaign.bind_sample(source_test_id, recording_id, &core.testing.2, acknowledge_sample.unwrap_or(false))?;
+        let mut available = Vec::new();
+        for target in targets.iter().filter(|t| seen.contains(&t.id)) {
+            if campaign.bind_credential(target, &benchmark_key(&core, target)?) { available.push(target); }
+            else { plan.notices.push(format!("{}: credential changed or old progress has no credential binding. Skipped; reset this target's saved progress before using the replacement key. Other targets can continue.", target.name)); }
+        }
+        plan.jobs.retain(|job| available.iter().any(|t| benchmark::same_target(t, &job.target)));
+        campaign.merge(&plan.jobs)?;
+        plan.jobs.retain(|job| campaign.entries.iter().any(|e| e.status == benchmark::Status::Queued && e.job.model == job.model && e.job.target.id == job.target.id && e.job.target.provider == job.target.provider && e.job.target.base_url == job.target.base_url));
+        inner.session.campaign = Some(campaign);
+        let saved = core.testing.save_campaign(&mut inner);
+        emit(&app, inner.session.snapshot());
+        saved?;
         inner.benchmark_plan = Some((plan.clone(), bindings));
         Ok(plan)
     }).await.map_err(|_| "The comparison planning worker failed".to_string())?
+}
+
+#[tauri::command]
+pub fn next_benchmark_batch(app: AppHandle, source_test_id: u64, acknowledge_sample: bool, retry: bool) -> Result<amber_core::benchmark::Plan, String> {
+    use amber_core::benchmark::{self, CredentialBindings, Plan};
+    let core = app.state::<Core>();
+    let _credentials = core.credential_guard();
+    let targets = benchmark_targets(&core);
+    let mut inner = core.testing.0.lock().unwrap();
+    inner.session.ensure_idle()?;
+    inner.benchmark_plan = None;
+    inner.benchmark_revision += 1;
+    core.testing.load_campaign(&mut inner)?;
+    let (recording_id, audio) = inner.session.recording(source_test_id).ok_or("Record or select a retained sample first")?;
+    let mut campaign = inner.session.campaign.clone().ok_or("Build a catalog first")?;
+    campaign.bind_sample(source_test_id, recording_id, &core.testing.2, acknowledge_sample)?;
+    let mut notices = Vec::new();
+    let mut available = Vec::new();
+    let mut keys = std::collections::HashMap::new();
+    for target in &targets {
+        let Ok(key) = benchmark_key(&core, target) else { continue; };
+        if campaign.bind_credential(target, &key) {
+            available.push(target.clone()); keys.insert(target.id.clone(), key);
+        } else {
+            notices.push(format!("{}: credential changed or old progress has no credential binding. Skipped; reset this target's saved progress before using the replacement key. Other targets can continue.", target.name));
+        }
+    }
+    let (jobs, skipped) = campaign.available_candidates(retry, &available);
+    if skipped > 0 { notices.push(format!("{skipped} matching models skipped because their endpoint or original credential is unavailable. Their progress is unchanged; restore the configuration or explicitly reset the target.")); }
+    if jobs.is_empty() { notices.push("No runnable matching candidates remain. No requests will start.".into()); }
+    let mut plan = Plan { id: amber_core::api::new_key(), source_test_id, audio_ms: audio.prepared_audio_ms,
+        audio_bytes: audio.wav.len(), jobs, notices };
+    let mut bindings = CredentialBindings::new(&plan.id);
+    for job in &mut plan.jobs {
+        let target = available.iter().find(|t| benchmark::same_target(t, &job.target)).ok_or("Queued target unavailable")?;
+        job.target = target.clone();
+        bindings.bind(&target.id, &keys[&target.id]);
+        job.estimate = benchmark::estimate(job, &audio.wav);
+    }
+    inner.session.campaign = Some(campaign);
+    let saved = core.testing.save_campaign(&mut inner);
+    emit(&app, inner.session.snapshot());
+    saved?;
+    inner.benchmark_plan = Some((plan.clone(), bindings));
+    Ok(plan)
+}
+
+#[tauri::command]
+pub fn reset_benchmark_target(app: AppHandle, entry_index: usize) -> Result<(), String> {
+    let core = app.state::<Core>();
+    let mut inner = core.testing.0.lock().unwrap();
+    inner.session.ensure_idle()?;
+    core.testing.load_campaign(&mut inner)?;
+    inner.benchmark_plan = None;
+    inner.benchmark_revision += 1;
+    let previous = inner.session.campaign.clone();
+    inner.session.campaign.as_mut().ok_or("No saved campaign")?.reset_target(entry_index)?;
+    let result = core.testing.save_campaign(&mut inner);
+    if result.is_err() { inner.session.campaign = previous; }
+    else { inner.session.benchmark = None; }
+    emit(&app, inner.session.snapshot());
+    result
+}
+
+#[tauri::command]
+pub fn clear_benchmark_campaign(app: AppHandle) -> Result<(), String> {
+    let core = app.state::<Core>();
+    let mut inner = core.testing.0.lock().unwrap();
+    inner.session.ensure_idle()?;
+    crate::secrets::remove_encrypted(&core.testing.campaign_path())?;
+    inner.session.campaign = None;
+    inner.session.campaign_storage_error = None;
+    inner.campaign_loaded = true;
+    inner.benchmark_plan = None;
+    inner.benchmark_revision += 1;
+    inner.session.benchmark = None;
+    emit(&app, inner.session.snapshot());
+    Ok(())
 }
 
 #[tauri::command]
@@ -267,6 +395,7 @@ pub fn start_benchmark(app: AppHandle, plan_id: String, selected_jobs: Vec<usize
     if inner.benchmark_plan.as_ref().is_none_or(|(p, _)| p.id != plan_id) { return Err("This plan expired. Build a new plan.".into()); }
     let (recording_id, audio) = inner.session.recording(plan.source_test_id).ok_or("This sample expired. Build a new plan.")?;
     plan.validate(&audio)?;
+    core.testing.save_campaign(&mut inner)?;
     let id = inner.session.allocate_test_id()?;
     crate::dictation::reserve_test(&app)?;
     #[cfg(target_os = "linux")]
@@ -298,9 +427,18 @@ pub fn start_benchmark(app: AppHandle, plan_id: String, selected_jobs: Vec<usize
         let mut run = run;
         let options = amber_core::engine::TranscribeOptions::new(&settings.language, &settings.vocabulary);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run.execute(&audio, &cancel, |job, wav, cancel| amber_core::benchmark::transcribe(job, &keys[&job.target.id], wav, &options, cancel), |run| {
+            run.execute(&audio, &cancel, |job, wav, cancel| {
+                {
+                    let mut inner = core.testing.0.lock().unwrap();
+                    if let Some(campaign) = &mut inner.session.campaign { campaign.begin_attempt(job); }
+                    if let Err(error) = core.testing.save_campaign(&mut inner) { cancel.cancel(); return Err(error); }
+                }
+                amber_core::benchmark::transcribe(job, &keys[&job.target.id], wav, &options, cancel)
+            }, |run| {
                 let mut inner = core.testing.0.lock().unwrap();
                 inner.session.benchmark = Some(run.clone());
+                if let Some(campaign) = &mut inner.session.campaign { campaign.observe(run); }
+                if core.testing.save_campaign(&mut inner).is_err() { cancel.cancel(); }
                 inner.session.revision += 1;
                 let snapshot = inner.session.snapshot();
                 drop(inner);
@@ -309,7 +447,7 @@ pub fn start_benchmark(app: AppHandle, plan_id: String, selected_jobs: Vec<usize
         }));
         if outcome.is_err() {
             for row in &mut run.rows {
-                if matches!(row.status, amber_core::benchmark::Status::Queued | amber_core::benchmark::Status::Running) {
+                if row.status == amber_core::benchmark::Status::Running {
                     row.status = amber_core::benchmark::Status::Error;
                     row.error = Some("Comparison worker failed; no retry was attempted".into());
                 }
@@ -317,6 +455,8 @@ pub fn start_benchmark(app: AppHandle, plan_id: String, selected_jobs: Vec<usize
             run.finished = true;
         }
         let mut inner = core.testing.0.lock().unwrap();
+        if let Some(campaign) = &mut inner.session.campaign { campaign.observe(&run); }
+        let _ = core.testing.save_campaign(&mut inner);
         inner.session.benchmark = Some(run);
         inner.session.cancel();
         inner.session.settled();
@@ -533,7 +673,7 @@ mod tests {
         }
     }
 
-    fn testing() -> Testing { Testing(Mutex::new(Inner::default()), PathBuf::new()) }
+    fn testing() -> Testing { Testing(Mutex::new(Inner::default()), PathBuf::new(), amber_core::api::new_key()) }
 
     #[test]
     fn clear_comparison_discards_pending_credentials_and_invalidates_inflight_planning() {

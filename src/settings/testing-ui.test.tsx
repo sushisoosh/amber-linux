@@ -57,8 +57,8 @@ test("batch popup is inert on render and exposes cancellation while running", ()
   assert.match(html, /All configured credentials \/ providers/);
   assert.match(html, /Cancel active request and queue/);
   assert.match(html, /disabled=""[^>]*>Clear comparison results/);
-  assert.match(html, /Closing retains results until you clear them/);
-  assert.match(html, /Opening this popup does not discover models or run inference/);
+  assert.match(html, /Current batch transcripts last until cleared, replaced or app exit/);
+  assert.match(html, /Opening this popup never discovers models or runs inference/);
   assert.doesNotMatch(html, /Run confirmed comparison/);
   state.phase = "cancelling";
   assert.match(renderToStaticMarkup(<BenchmarkDialog state={state} blocked={false} close={() => {}} />), /disabled=""[^>]*>Cancel active request and queue/);
@@ -68,12 +68,13 @@ test("batch actions plan without inference, require consent, invalidate edits an
   const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
   const calls: { command: string; args: Record<string, unknown> }[] = [];
   let planReply = benchmarkPlan;
-  Object.defineProperty(globalThis, "window", { configurable: true, value: { __TAURI_INTERNALS__: {
+  let approveReset = false;
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { confirm: () => approveReset, __TAURI_INTERNALS__: {
     invoke: async (command: string, args: Record<string, unknown>) => {
       calls.push({ command, args });
       if (command === "get_benchmark_targets") return [benchmarkPlan.jobs[0].target];
-      if (command === "plan_benchmark") return planReply;
-      assert.ok(["start_benchmark", "cancel_test_recording", "clear_benchmark_results"].includes(command));
+      if (command === "plan_benchmark" || command === "next_benchmark_batch") return planReply;
+      assert.ok(["start_benchmark", "cancel_test_recording", "clear_benchmark_results", "reset_benchmark_target"].includes(command));
     },
   } } });
   t.after(() => { if (previous) Object.defineProperty(globalThis, "window", previous); else Reflect.deleteProperty(globalThis, "window"); });
@@ -145,6 +146,36 @@ test("batch actions plan without inference, require consent, invalidate edits an
   assert.equal(nodes(tree).some((n) => n.type === BenchmarkConfirmation), false);
   state.benchmark = null; tree = render();
   assert.equal(nodes(tree).some((n) => n.type === BenchmarkResults), false);
+  state.campaign = { entries: [{ job: benchmarkPlan.jobs[0], status: "queued", sampleGroup: 0, ms: null, realTimeFactor: null }], sourceTestId: null, recordingId: null, sampleGroup: 1 };
+  tree = render();
+  assert.equal(button(tree, "Next 64 pending models").props.disabled, true, "restart requires sample acknowledgement");
+  const acknowledgement = nodes(tree).find((n) => n.type === "label" && String(n.props.children).includes("Original sample changed"))!;
+  nodes(acknowledgement).find((n) => n.type === "input")!.props.onChange({ target: { checked: true } });
+  tree = render(); planReply = benchmarkPlan;
+  const before = calls.filter((c) => c.command === "start_benchmark").length;
+  button(tree, "Next 64 pending models").props.onClick(); await settle(); tree = render();
+  assert.deepEqual(calls.at(-1), { command: "next_benchmark_batch", args: { sourceTestId: result.id, acknowledgeSample: true, retry: false } });
+  assert.equal(calls.filter((c) => c.command === "start_benchmark").length, before);
+  confirmation = nodes(tree).find((n) => n.type === BenchmarkConfirmation)!;
+  assert.equal(confirmation.props.confirmed, false);
+  state.campaign.sourceTestId = result.id + 1; state.campaign.recordingId = result.recordingId; tree = render();
+  assert.equal(button(tree, "Next 64 pending models").props.disabled, false, "a replay alias of the same recording needs no acknowledgement");
+  button(tree, "Review retry of up to 64 failed / interrupted models").props.onClick(); await settle();
+  assert.equal(calls.at(-1)?.args.retry, true);
+  assert.equal(calls.filter((c) => c.command === "start_benchmark").length, before);
+  planReply = { ...benchmarkPlan, jobs: [], notices: ["70 matching models skipped because their endpoint or original credential is unavailable."] };
+  tree = render(); button(tree, "Next 64 pending models").props.onClick(); await settle(); tree = render();
+  candidates = nodes(tree).find((n) => n.type === BenchmarkCandidates)!;
+  assert.match(renderToStaticMarkup(React.createElement(BenchmarkCandidates, candidates.props as any)), /70 matching models skipped/);
+  confirmation = nodes(tree).find((n) => n.type === BenchmarkConfirmation)!;
+  assert.equal(confirmation.props.plan.jobs.length, 0);
+  const reset = nodes(tree).find((n) => n.type === "button" && React.Children.toArray(n.props.children).join("").startsWith("Reset Groq"))!;
+  const previousCalls = calls.length;
+  reset.props.onClick(); await settle(); assert.equal(calls.length, previousCalls, "reset must be explicitly confirmed");
+  approveReset = true; reset.props.onClick(); await settle(); tree = render();
+  assert.deepEqual(calls.at(-1), { command: "reset_benchmark_target", args: { entryIndex: 0 } });
+  assert.equal(nodes(tree).some((n) => n.type === BenchmarkConfirmation), false);
+  assert.equal(calls.filter((c) => c.command === "start_benchmark").length, before);
 });
 
 test("large candidate catalogs expose selection without implying all models will run", () => {
