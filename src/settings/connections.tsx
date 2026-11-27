@@ -111,9 +111,9 @@ export function ConnectionModelPicker({ connection, purpose, model, presets, onS
     <Row label={purpose === "speech" ? "Speech model" : "Cleanup model"} hint={openRouter
       ? `Selected ID: ${model || "none"}. ${available.find((m) => m.id === model)?.note ?? "Choose from the live catalog or enter a model ID below."}`
       : available.find((m) => m.id === model)?.note ?? "Choose a provider preset or discover models from this saved connection."}>
-      <select className={openRouter ? "credential-address" : undefined} aria-label={openRouter ? "OpenRouter cleanup model" : `${purpose} connection model`} value={model} disabled={disabled} onChange={(e) => onSelect(e.target.value)}>
+      <select className={openRouter ? "credential-address" : undefined} aria-label={openRouter ? `OpenRouter ${purpose} model` : `${purpose} connection model`} value={model} disabled={disabled} onChange={(e) => onSelect(e.target.value)}>
         {!model && <option value="">Choose a model</option>}
-        {model && !models.some((m) => m.id === model) && <option value={model}>{model} (current selection)</option>}
+        {!!model && !models.some((m) => m.id === model) && <option value={model}>{model} (current selection)</option>}
         {models.map((m) => <option key={m.id} value={m.id}>{openRouter && m.label !== m.id ? `${m.label} (${m.id})` : m.label}</option>)}
       </select>
     </Row>

@@ -100,6 +100,9 @@ function CredentialEditor({ provider, addresses, refresh, toast }: {
   return (
     <Section title={provider.name}>
       <Row label="Available for" hint={provider.supportsSpeech && provider.supportsCleanup ? "Speech recognition and smart cleanup" : provider.supportsSpeech ? "Speech recognition only" : "Smart cleanup only"} />
+      {provider.supportsSpeech && provider.models.length === 0 && !custom && <Row label="Speech compatibility" hint={provider.id === "anthropic"
+        ? "Engine selection can be saved, but native Anthropic audio is not implemented. No audio is uploaded."
+        : "Speech requires an audio-input model and an OpenAI-compatible audio chat API. Selection and a saved key do not guarantee audio support."} />}
       <form onSubmit={(e) => { e.preventDefault(); void changeKey(key); }}>
         {custom && <>
           <Row label="Address for this key" hint="Keys are scoped to the server's scheme, host and port, on both desktop platforms. This field chooses the key to manage; it does not change your Engine or Cleanup addresses.">
@@ -132,12 +135,13 @@ function CredentialEditor({ provider, addresses, refresh, toast }: {
 }
 
 export function CredentialLink({ provider, go }: {
-  provider: Pick<ProviderInfo, "id" | "name" | "hasKey">;
+  provider: Pick<ProviderInfo, "id" | "name" | "hasKey"> & Partial<Pick<ProviderInfo, "needsKey">>;
   go: PageProps["go"];
 }) {
   return <Row label="API key" hint={provider.id === "custom"
     ? "Manage address-scoped keys in Credentials. Keys from a different scheme, host or port are never reused."
-    : provider.hasKey ? `Uses the ${provider.name} key in Credentials.` : `No ${provider.name} key yet. Add one in Credentials without changing your engine.`}>
+    : provider.hasKey ? `Uses the ${provider.name} key in Credentials.` : provider.needsKey === false ? "This provider does not require an API key."
+    : `No ${provider.name} key yet. Add one in Credentials without changing your engine.`}>
     <button className="btn" onClick={() => go("credentials")}>Manage keys</button>
   </Row>;
 }

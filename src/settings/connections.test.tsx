@@ -162,6 +162,17 @@ function click(tree: React.ReactNode, label: string) {
   button.onClick!({} as React.MouseEvent<HTMLButtonElement>);
 }
 
+test("OpenRouter speech picker filters audio models and retains manual fallback", async (t) => {
+  const { h, render, selected } = picker(t, { purpose: "speech", model: "", presets: [] });
+  render();
+  await h.pending[0].resolve(catalog);
+  const tree = render();
+  assert.deepEqual(optionIds(tree), ["", "vendor/speech-only"]);
+  assert.equal(control(tree, "select", "OpenRouter speech model").value, "");
+  assert.match(renderToStaticMarkup(tree), /Manual speech model ID/);
+  assert.deepEqual(selected, []);
+});
+
 test("OpenRouter picker auto-loads the public catalog without keys and lists more than two returned models", async (t) => {
   const { h, render, selected } = picker(t);
   let tree = render();

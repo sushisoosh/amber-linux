@@ -244,7 +244,7 @@ function ServerEngine(p: PageProps) {
           const id = e.target.value;
             void save((x) => {
               x.server.provider = id;
-              x.server.model = providers.find((p) => p.id === id)?.models[0]?.id ?? x.server.model;
+              x.server.model = providers.find((p) => p.id === id)?.models[0]?.id ?? (id === "custom" ? "whisper-1" : "");
             });
           }}>
           {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
@@ -253,6 +253,9 @@ function ServerEngine(p: PageProps) {
       {provider.id === "tinfoil" && <Row label="Tinfoil connection" hint="Uses https://inference.tinfoil.sh/v1 for audio. HTTPS only: unlike Amber for Android, this desktop client does not verify Tinfoil's enclave attestation. The same saved key is available for cleanup." />}
       {provider.id === "elevenlabs" && <Row label="ElevenLabs options" hint="Transcription only, without speaker labels. Vocabulary keyterms are not sent because ElevenLabs charges extra for them. Provider retention and billing policies still apply." />}
       {provider.id === "deepgram" && <Row label="Deepgram options" hint="Vocabulary keyterms are not sent because Deepgram charges extra for them on recorded audio. Automatic detection is used when more than one language is selected. Provider retention and billing policies still apply." />}
+      {provider.models.length === 0 && !custom && <Row label="Audio compatibility" hint={provider.id === "anthropic"
+        ? "You can save this selection, but Anthropic's native audio transport is not implemented in Amber. Recognition fails before uploading audio. Choose another provider to transcribe."
+        : `${provider.id === "openrouter" ? "Uses audio chat completions" : "Experimental audio chat transport"} with base64 WAV, not the Whisper transcription endpoint. Choose an audio-input model with text output. The provider must accept OpenAI-compatible input_audio messages; listed text models are not necessarily audio-capable. No protocol retry. Chat models can hallucinate or follow spoken instructions rather than transcribe; review the result.`} />}
       {custom && !connection && (
         <Row label="Address" hint="An OpenAI-compatible HTTPS base URL. Plain HTTP is allowed only on a literal loopback address, such as http://127.0.0.1:8000/v1.">
           <input
@@ -265,7 +268,7 @@ function ServerEngine(p: PageProps) {
           />
         </Row>
       )}
-      {connection ? <ConnectionModelPicker key={`${connection.id}:${connection.provider}:${connection.baseUrl}`} connection={connection} purpose="speech" model={s.server.model}
+      {connection || provider.id === "openrouter" ? <ConnectionModelPicker key={connection ? `${connection.id}:${connection.provider}:${connection.baseUrl}` : "openrouter"} connection={connection ?? "openrouter"} purpose="speech" model={s.server.model}
         presets={provider.models} disabled={p.settingsSaving} onSelect={(id) => void save((x) => { x.server.model = id; })} /> : <Row label="Model" hint={provider.models.find((m) => m.id === s.server.model)?.note}>
         {provider.models.length > 0 ? (
           <select aria-label="Speech model" value={s.server.model} onChange={(e) => save((x) => (x.server.model = e.target.value))}>
@@ -277,7 +280,7 @@ function ServerEngine(p: PageProps) {
             aria-label="Speech model ID"
             key={`${provider.id}:${s.server.model}`}
             defaultValue={s.server.model}
-            placeholder="whisper-1"
+            placeholder={custom ? "whisper-1" : "Audio-input model ID"}
             onBlur={(e) => e.target.value.trim() && e.target.value.trim() !== s.server.model && save((x) => (x.server.model = e.target.value.trim()))}
           />
         )}
@@ -289,7 +292,7 @@ function ServerEngine(p: PageProps) {
           <option value="opus">Ogg Opus (lossy, ~32 kbps)</option>
         </select>
       </Row>
-      {s.server.uploadFormat === "opus" && <Row label="Format compatibility" hint={["deepgram", "elevenlabs", "mistral"].includes(provider.id)
+      {s.server.uploadFormat === "opus" && <Row label="Format compatibility" hint={["deepgram", "elevenlabs", "mistral"].includes(provider.id) || (!custom && provider.models.length === 0)
         ? "This connector currently sends lossless WAV. The test details report the actual upload and the reason Opus was not used. Amber never retries a rejected paid request with another format."
         : custom
         ? "Amber servers must advertise Opus; otherwise their supported WAV format is used. Older Amber catalogs without an audio list imply WAV. Other OpenAI-compatible servers receive the requested Ogg Opus format without a guarantee of support. If rejected, select WAV yourself; Amber will not retry a paid request."

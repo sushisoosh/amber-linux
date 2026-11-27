@@ -1153,17 +1153,41 @@ test("Missing imported files can be removed but cannot be downloaded as a catalo
   assert.deepEqual(visibleSpeechModels([p.item], "imported", "none"), [p.item]);
 });
 
-test("Cleanup-only providers have credentials but never appear as speech engines", () => {
+test("Anthropic remains selectable with an explicit native audio limitation", () => {
   const p = props();
   p.ov.providers.push({ id: "anthropic", name: "Anthropic", baseUrl: "https://api.anthropic.com/v1", models: [],
-    hasKey: false, keyUrl: "", needsKey: true, supportsSpeech: false, supportsCleanup: true });
+    hasKey: false, keyUrl: "", needsKey: true, supportsSpeech: true, supportsCleanup: true });
+  p.s.server.provider = "anthropic";
   const speech = render(EnginePage, p);
-  assert.doesNotMatch(speech, /Anthropic/);
+  assert.match(speech, /Anthropic/);
+  assert.match(speech, /Recognition fails before uploading audio/);
   assert.match(speech, /Speech model ID/);
   const credentials = render(CredentialsPage, p);
   assert.match(credentials, /Anthropic API key/);
-  assert.match(credentials, /Smart cleanup only/);
+  assert.match(credentials, /native Anthropic audio is not implemented/);
   assert.match(credentials, /Speech recognition and smart cleanup/);
+});
+
+test("Every added speech provider offers default and saved routes with manual models", () => {
+  for (const id of ["openrouter", "cerebras", "gemini", "deepseek", "anthropic", "ollama"]) {
+    const p = props();
+    p.ov.providers.push({ id, name: id, baseUrl: `https://${id}.example/v1`, models: [],
+      hasKey: false, keyUrl: "", needsKey: id !== "ollama", supportsSpeech: true, supportsCleanup: true });
+    p.s.server.provider = id;
+    p.s.server.model = "";
+    const html = render(EnginePage, p);
+    assert.match(html, new RegExp(`value="${id}" selected=""`));
+    assert.match(html, /Audio compatibility/);
+    assert.match(html, id === "openrouter" ? /OpenRouter speech model/ : /Speech model ID/);
+    if (!["openrouter", "anthropic"].includes(id)) assert.match(html, /Experimental audio chat transport/);
+    p.s.connections = [{ id: `conn_${id}`, name: "Audio account", provider: id, baseUrl: `https://${id}.example/v1` }];
+    assert.equal(availableConnections(p.s.connections, p.ov.providers, "speech").length, 1);
+    p.s.server.connectionId = `conn_${id}`;
+    const saved = render(EnginePage, p);
+    assert.match(saved, /Audio account/);
+    assert.match(saved, /Manual speech model ID/);
+    assert.equal(p.s.server.model, "");
+  }
 });
 
 test("Recorder provides stop/cancel, safe processing controls, failed retry and the ready label", () => {
@@ -1200,7 +1224,7 @@ test("Empty recorder shows manual fallback and capability diagnostics without a 
   assert.doesNotMatch(html, />Copy</);
 });
 
-test("Cerebras is available for cleanup, credentials and named connections but never speech", (t) => {
+test("Cerebras is available for cleanup and experimental speech with named connections", (t) => {
   const chat: ChatProvider = { id: "cerebras", name: "Cerebras", hasKey: false, models: [
     { id: "qwen-3.8-27b", label: "Qwen 3.8 27B", note: "recommended for cleanup; reasoning off" },
     { id: "gpt-oss-120b", label: "GPT OSS 120B", note: "low reasoning" },
@@ -1212,7 +1236,7 @@ test("Cerebras is available for cleanup, credentials and named connections but n
   for (const platform of ["linux", "windows"] as const) {
     const p = props(platform, { cleanup: { ...settings.cleanup, engine: "server", provider: "cerebras", model: "qwen-3.8-27b" } });
     p.ov.providers.push({ id: "cerebras", name: "Cerebras", baseUrl: "https://api.cerebras.ai/v1", hasKey: false,
-      needsKey: true, keyUrl: "https://cloud.cerebras.ai", models: [], supportsSpeech: false, supportsCleanup: true });
+      needsKey: true, keyUrl: "https://cloud.cerebras.ai", models: [], supportsSpeech: true, supportsCleanup: true });
     const before = structuredClone(p.s);
     const cleanup = render(CleanupPage, p);
     assert.match(cleanup, /value="cerebras" selected="">Cerebras/);
@@ -1223,12 +1247,12 @@ test("Cerebras is available for cleanup, credentials and named connections but n
     const credentials = render(CredentialsPage, p);
     assert.match(credentials, /Cerebras/);
     assert.match(credentials, /aria-label="Cerebras API key"/);
-    assert.match(credentials, /Smart cleanup only/);
+    assert.match(credentials, /Speech recognition and smart cleanup/);
     assert.match(credentials, />Get a key</);
-    assert.doesNotMatch(render(EnginePage, p), /value="cerebras"|Qwen 3\.8|GPT OSS/);
+    assert.match(render(EnginePage, p), /value="cerebras"/);
     assert.deepEqual(p.s, before);
     p.s.connections = [{ id: "conn_cerebras", name: "Cerebras account", provider: "cerebras", baseUrl: "https://api.cerebras.ai/v1" }];
-    assert.equal(availableConnections(p.s.connections, p.ov.providers, "speech").length, 0);
+    assert.equal(availableConnections(p.s.connections, p.ov.providers, "speech").length, 1);
     assert.equal(availableConnections(p.s.connections, p.ov.providers, "cleanup").length, 1);
     p.s.cleanup.connectionId = "conn_cerebras";
     const saved = render(CleanupPage, p);

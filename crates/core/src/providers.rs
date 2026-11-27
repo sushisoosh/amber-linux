@@ -19,7 +19,7 @@ pub struct ChatModel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpeechApi { OpenAi, Mistral, Deepgram, ElevenLabs }
+pub enum SpeechApi { OpenAi, AudioChat, Mistral, Deepgram, ElevenLabs }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CleanupApi { OpenAi, Anthropic }
@@ -34,16 +34,19 @@ pub struct Provider {
     /// Where to get a key.
     pub key_url: &'static str,
     pub needs_key: bool,
+    /// Dedicated speech transport, if known. Otherwise OpenAI chat adapters may try audio
+    /// input; native adapters without an audio schema fail before upload.
     pub speech_api: Option<SpeechApi>,
     pub cleanup_api: Option<CleanupApi>,
 }
 
 impl Provider {
-    pub fn supports_speech(&self) -> bool { self.speech_api.is_some() }
+    /// Selectable for speech; model and transport compatibility are checked separately.
+    pub fn supports_speech(&self) -> bool { true }
     pub fn supports_cleanup(&self) -> bool { self.cleanup_api.is_some() }
 
     pub fn default_model(&self) -> &'static str {
-        self.models.first().map(|m| m.id).unwrap_or("whisper-1")
+        self.models.first().map(|m| m.id).unwrap_or(if self.id == "custom" { "whisper-1" } else { "" })
     }
 
     pub fn chat_model(&self, id: &str) -> Option<&'static ChatModel> {
@@ -389,7 +392,7 @@ mod tests {
             assert_eq!(by_id(p.id).map(|q| q.id), Some(p.id));
             if !p.base_url.is_empty() {
                 assert!(check_base_url(p.base_url).is_ok(), "{}", p.id);
-                assert_eq!(!p.models.is_empty(), p.supports_speech());
+                assert!(p.supports_speech());
                 assert_eq!(!p.chat_models.is_empty(), p.supports_cleanup());
             }
             assert!(p.supports_speech() || p.supports_cleanup());
@@ -413,10 +416,11 @@ mod tests {
     }
 
     #[test]
-    fn cerebras_is_cleanup_only_and_preserves_model_selections() {
+    fn cerebras_allows_manual_speech_and_preserves_model_selections() {
         let provider = by_id("cerebras").unwrap();
         assert!(provider.needs_key && provider.supports_cleanup());
-        assert!(!provider.supports_speech() && provider.models.is_empty());
+        assert!(provider.supports_speech() && provider.models.is_empty());
+        assert_eq!(provider.default_model(), "");
         assert_eq!(provider.cleanup_api, Some(CleanupApi::OpenAi));
         assert_eq!(effective_base_url(provider, "https://other.example"), "https://api.cerebras.ai/v1");
         assert_eq!(provider.key_url, "https://cloud.cerebras.ai");

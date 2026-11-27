@@ -283,6 +283,10 @@ fn parse_catalog(provider: &Provider, root: &Value) -> Result<Discovery, SttErro
         // Curated entries are compatibility evidence; model-name guesses are not.
         if provider.models.iter().any(|m| m.id == id) { capabilities.push(Capability::Speech); }
         if provider.chat_models.iter().any(|m| m.id == id) { capabilities.push(Capability::Cleanup); }
+        if provider.id == "openrouter" && has_string(entry.pointer("/architecture/input_modalities"), "audio")
+            && has_string(entry.pointer("/architecture/output_modalities"), "text") {
+            capabilities.push(Capability::Speech);
+        }
         let advertised = match provider.id {
             "custom" if root.get("amber").is_some_and(Value::is_object) => match entry.pointer("/amber/kind").and_then(Value::as_str) {
                 Some("speech") => Some(Capability::Speech), Some("cleanup") => Some(Capability::Cleanup), _ => None,
@@ -333,6 +337,40 @@ mod tests {
 
     fn connection(id: &str, provider: &str, base: &str) -> Connection {
         Connection { id: id.into(), name: "My server".into(), provider: provider.into(), base_url: base.into() }
+    }
+
+    #[test]
+    fn every_provider_preserves_speech_selection_and_manual_models() {
+        for provider in providers::ALL {
+            for model in ["", "vendor/manual-audio"] {
+                let mut s = Settings::default();
+                s.server.provider = provider.id.into();
+                s.server.base_url = "https://example.com/v1".into();
+                s.server.model = model.into();
+                let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&s.clone().sanitized()).unwrap()).unwrap();
+                assert_eq!(resolve_speech(&restored).unwrap().provider.id, provider.id);
+                assert_eq!(restored.server.model, if model.is_empty() { provider.default_model() } else { model });
+                s.connections.push(connection("conn_speech", provider.id, if provider.id == "custom" { "https://example.com/v1" } else { "" }));
+                s.server.connection_id = Some("conn_speech".into());
+                let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&s.sanitized()).unwrap()).unwrap();
+                assert!(validate_settings(&restored).is_ok());
+                assert_eq!(resolve_speech(&restored).unwrap().provider.id, provider.id);
+                assert_eq!(restored.server.model, if model.is_empty() { provider.default_model() } else { model });
+            }
+        }
+    }
+
+    #[test]
+    fn openrouter_speech_requires_audio_input_and_text_output() {
+        let result = parse_catalog(&providers::OPENROUTER, &json!({"data":[
+            {"id":"audio-chat","architecture":{"input_modalities":["text","audio"],"output_modalities":["text"]},"supported_parameters":["temperature","max_tokens"]},
+            {"id":"audio-only","architecture":{"input_modalities":["audio"],"output_modalities":["audio"]}},
+            {"id":"tts","architecture":{"input_modalities":["text"],"output_modalities":["audio"]}},
+            {"id":"stt","architecture":{"input_modalities":["audio"],"output_modalities":["transcription"]}},
+            {"id":"unknown"}
+        ]})).unwrap();
+        assert_eq!(result.models[0].capabilities, [Capability::Speech, Capability::Cleanup]);
+        assert!(result.models[1..].iter().all(|m| m.capabilities.is_empty()));
     }
 
     #[test]
@@ -405,11 +443,11 @@ mod tests {
         assert!(!snapshot.connections[0].same_endpoint(&s.connections[0]));
         assert_eq!(resolve_speech(&snapshot).unwrap().base_url, providers::DEEPGRAM.base_url);
         s.server.connection_id = Some("conn_chat".into());
-        assert!(resolve_speech(&s).is_err());
+        assert_eq!(resolve_speech(&s).unwrap().provider.id, "anthropic");
     }
 
     #[test]
-    fn cerebras_saved_connection_is_fixed_address_and_cleanup_only() {
+    fn cerebras_saved_connection_is_fixed_address_and_allows_speech() {
         let c = connection("conn_cerebras", "cerebras", "");
         assert_eq!(c.normalized().unwrap().base_url, "https://api.cerebras.ai/v1");
         assert!(connection("conn_cerebras", "cerebras", "https://elsewhere.example/v1").normalized().is_err());
@@ -426,8 +464,8 @@ mod tests {
         assert!(resolved.cleaner("test-key", &restored.cleanup.model).is_ok());
         let mut speech = restored;
         speech.server.connection_id = Some("conn_cerebras".into());
-        assert!(resolve_speech(&speech).is_err());
-        assert!(validate_settings(&speech).is_err());
+        assert!(resolve_speech(&speech).is_ok());
+        assert!(validate_settings(&speech).is_ok());
     }
 
     #[test]

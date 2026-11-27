@@ -607,9 +607,9 @@ mod tests {
             settings.cleanup.model.clear();
             let saved = serde_json::to_vec(&settings).unwrap();
             let settings = serde_json::from_slice::<Settings>(&saved).unwrap().sanitized();
-            assert_eq!(settings.server.provider, if provider.supports_speech() { provider.id } else { "groq" });
+            assert_eq!(settings.server.provider, provider.id);
             assert_eq!(settings.cleanup.provider, if provider.supports_cleanup() { provider.id } else { "groq" });
-            if provider.supports_speech() { assert_eq!(settings.server.model, provider.default_model()); }
+            assert_eq!(settings.server.model, provider.default_model());
             if provider.supports_cleanup() {
                 assert_eq!(settings.cleanup.model, provider.chat_models.first().map(|m| m.id).unwrap_or_default());
             }
