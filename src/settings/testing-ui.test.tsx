@@ -213,8 +213,8 @@ const result: TestResult = {
   id: 7, at: 1700000000000, recordingId: 3, sourceTestId: 3, canReplay: true,
   config: {
     engine: "server", local: { runtime: "cpu", model: "local-snapshot", threads: 4, keepLoaded: true, chunking: true },
-    server: { connectionId: null, provider: "custom", baseUrl: "https://speech.example/v1", model: "requested-cloud", uploadFormat: "opus", localFallback: true },
-    cleanup: { connectionId: null, smart: true, engine: "server", fillers: true, spokenPunctuation: false, germanCommas: true, localRuntime: "cpu", localModel: "local-cleaner", provider: "custom", baseUrl: "https://cleanup.example/v1", model: "old-cleaner" },
+    server: { connectionId: null, provider: "custom", baseUrl: "https://speech.example/v1", model: "requested-cloud", uploadFormat: "opus", localFallback: true, live: "off" },
+    cleanup: { connectionId: null, smart: true, early: false, engine: "server", fillers: true, spokenPunctuation: false, germanCommas: true, localRuntime: "cpu", localModel: "local-cleaner", provider: "custom", baseUrl: "https://cleanup.example/v1", model: "old-cleaner" },
     language: "en", vocabulary: "Amber", microphone: "Selected microphone",
     connections: [], instructions: [],
   },

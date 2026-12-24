@@ -3,6 +3,70 @@
 //! to wait for. Port of Amber for Android's `ChunkPlanner` and `ChunkedTranscription.join`,
 //! tests included.
 
+use crate::settings::{EngineKind, Settings};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    #[default]
+    Off,
+    Chunks,
+    Deepgram,
+}
+
+pub fn mode(s: &Settings, layout: &crate::local::Layout, running: Option<&str>) -> Mode {
+    match s.engine {
+        EngineKind::Local if s.local.chunking => {
+            // Stock Whisper always pays for a full encoder window, even on a short chunk.
+            match crate::imports::resolve(layout, running.unwrap_or(&s.local.model)) {
+                Ok(m) if m.short_context || m.is_onnx() => Mode::Chunks,
+                _ => Mode::Off,
+            }
+        }
+        EngineKind::Server if s.server.live != Mode::Off && !s.server.model.trim().is_empty() => {
+            let Ok(target) = crate::connections::resolve_speech(s) else { return Mode::Off };
+            match s.server.live {
+                Mode::Chunks if target.provider.speech_api.is_some() => Mode::Chunks,
+                Mode::Deepgram if target.provider.id == crate::providers::DEEPGRAM.id
+                    && target.base_url == crate::providers::DEEPGRAM.base_url && s.server.model == "nova-3" => Mode::Deepgram,
+                _ => Mode::Off,
+            }
+        }
+        _ => Mode::Off,
+    }
+}
+
+/// A choice to send partial audio/text to one account does not transfer to another.
+pub fn bind_consent(old: &Settings, next: &mut Settings) {
+    let destination = |target: Result<crate::connections::Resolved<'_>, String>| {
+        target.ok().map(|t| (t.provider.id, t.base_url, t.connection.map(|c| c.id.clone())))
+    };
+    if next.engine != old.engine || next.server.model != old.server.model
+        || destination(crate::connections::resolve_speech(next)) != destination(crate::connections::resolve_speech(old)) {
+        next.server.live = Mode::Off;
+    }
+    if !next.cleanup.smart || next.cleanup.engine != old.cleanup.engine || next.cleanup.model != old.cleanup.model
+        || next.cleanup.local_model != old.cleanup.local_model
+        || destination(crate::connections::resolve_cleanup(next)) != destination(crate::connections::resolve_cleanup(old)) {
+        next.cleanup.early = false;
+    }
+}
+
+/// Keep all inputs to the live worker and the final pass consistent. Delivery, history,
+/// and other unrelated preferences can still change while recording.
+pub fn pipeline_changed(old: &Settings, next: &Settings) -> bool {
+    old.engine != next.engine || old.server != next.server || old.local != next.local
+        || old.connections != next.connections || old.cleanup != next.cleanup
+        || old.language != next.language || old.vocabulary != next.vocabulary
+        || old.instructions != next.instructions || old.snippets != next.snippets || old.profiles != next.profiles
+}
+
+pub fn can_clean_early(s: &Settings, recognized: &str) -> bool {
+    s.cleanup.early && s.cleanup.smart && !s.terminal.enabled && s.profiles.is_empty()
+        && crate::instructions::match_start(&s.instructions, recognized).is_none()
+        && crate::estimate::cleanup_wanted(s, None, Some(recognized), true)
+}
+
 /// Decides where a running recording can be cut. Cuts land only in real pauses, in the
 /// middle of the pause, so no word is split. A chunk must be long enough to carry context
 /// ([min_chunk_ms]); a chunk without a pause is cut at [max_chunk_ms] - Whisper's window is
@@ -57,6 +121,11 @@ impl ChunkPlanner {
 
     pub fn frame_samples(&self) -> usize {
         (self.sample_rate * self.frame_ms / 1000) as usize
+    }
+
+    /// Only speculate after a pause cut (never a forced cut in continuous speech).
+    pub fn paused(&self) -> bool {
+        !self.speech_since_cut && self.silence_ms >= 500
     }
 
     pub fn on_frame(&mut self, total_samples: usize, rms: f32, speech: bool) -> Option<Chunk> {
@@ -244,6 +313,85 @@ pub fn prompt(vocabulary: &str, so_far: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_model_capability_and_consent_gate_live_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::local::Layout { root: dir.path().into() };
+        let mode = |s: &Settings, layout: &crate::local::Layout| super::mode(s, layout, None);
+        let mut s: Settings = serde_json::from_str(r#"{"server":{"provider":"groq"},"cleanup":{"smart":true}}"#).unwrap();
+        assert_eq!(s.server.live, Mode::Off);
+        assert!(!s.cleanup.early);
+        for id in ["futo-multilingual-244", "parakeet-v2-int8", "parakeet-v3-int8", "moonshine-tiny-int8", "moonshine-base-int8"] {
+            s.local.model = id.into();
+            assert_eq!(mode(&s, &layout), Mode::Chunks, "{id}");
+        }
+        s.local.chunking = false;
+        assert_eq!(mode(&s, &layout), Mode::Off);
+        s.local.chunking = true;
+        s.local.model = "base-q5_1".into();
+        assert_eq!(mode(&s, &layout), Mode::Off);
+        assert_eq!(super::mode(&s, &layout, Some("futo-multilingual-74")), Mode::Chunks);
+        s.engine = EngineKind::Server;
+        assert_eq!(mode(&s, &layout), Mode::Off);
+        s.server.live = Mode::Chunks;
+        assert_eq!(mode(&s, &layout), Mode::Chunks);
+        s.server.live = Mode::Deepgram;
+        s.server.model = "nova-3".into();
+        assert_eq!(mode(&s, &layout), Mode::Off, "a model name cannot authorize a different service");
+        s.server.provider = "deepgram".into();
+        assert_eq!(mode(&s, &layout), Mode::Deepgram);
+        s.server.connection_id = Some("conn_missing".into());
+        assert_eq!(mode(&s, &layout), Mode::Off);
+        s.server.live = Mode::Chunks;
+        assert_eq!(mode(&s, &layout), Mode::Off);
+    }
+
+    #[test]
+    fn live_consent_does_not_follow_endpoint_or_account_changes() {
+        let mut s = Settings::default().for_linux(false);
+        s.engine = EngineKind::Server;
+        s.server.provider = "custom".into();
+        s.server.base_url = "https://example.org/one".into();
+        s.server.live = Mode::Chunks;
+        s.cleanup.engine = EngineKind::Server;
+        s.cleanup.smart = true;
+        s.cleanup.provider = "custom".into(); // inherits the speech base
+        s.cleanup.early = true;
+        let mut next = s.clone();
+        next.history = !s.history;
+        bind_consent(&s, &mut next);
+        assert!(!pipeline_changed(&s, &next));
+        next.server.base_url = "https://example.org/two".into();
+        bind_consent(&s, &mut next);
+        assert_eq!(next.server.live, Mode::Off);
+        assert!(!next.cleanup.early);
+        assert!(pipeline_changed(&s, &next));
+        let mut next = s.clone();
+        next.connections.push(crate::connections::Connection { id: "conn_a".into(), name: "Another account".into(), provider: "custom".into(), base_url: s.server.base_url.clone() });
+        next.server.connection_id = Some("conn_a".into());
+        bind_consent(&s, &mut next);
+        assert_eq!(next.server.live, Mode::Off);
+    }
+
+    #[test]
+    fn instructions_keep_live_speech_but_never_transform_partial_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::local::Layout { root: dir.path().into() };
+        let mut s = Settings::default().for_linux(false);
+        s.cleanup.smart = true;
+        s.instructions.push(crate::instructions::Instruction { id: "bash".into(), name: "Bash".into(), keyword: "bash".into(),
+            prompt: crate::instructions::BASH_PROMPT.into(), enabled: true, output: crate::instructions::InstructionOutput::Shell });
+        assert_eq!(mode(&s, &layout, None), Mode::Chunks);
+        assert!(!can_clean_early(&s, "ordinary sentence"));
+        s.cleanup.early = true;
+        assert!(can_clean_early(&s, "ordinary sentence"));
+        assert!(!can_clean_early(&s, "bash list"));
+        let mut parts = Parts::default();
+        parts.texts.push("bash list".into());
+        let full = parts.with_tail(Some("all files"));
+        assert_eq!(crate::instructions::match_start(&s.instructions, &full).unwrap().body, "list all files");
+    }
 
     #[test]
     fn the_parts_keep_a_language_that_was_chosen() {

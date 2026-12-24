@@ -426,7 +426,15 @@ pub fn local_info(core: State<Core>) -> LocalInfo {
     LocalInfo {
         runtimes: local::RUNTIMES
             .iter()
-            .map(|r| LocalItem { id: r.id.into(), label: r.label.into(), note: r.note.into(), size_mb: r.size_mb, installed: layout.runtime_installed(r), wants_gpu: r.id == "cuda", replaced: false, family: None, imported: false })
+            .map(|r| {
+                // Linux has one built-in runtime. Keep its saved id and recommendation across builds.
+                let (label, note) = if cfg!(all(target_os = "linux", feature = "vulkan")) {
+                    ("Vulkan requested (built in)", "Whisper can fall back to CPU. No runtime download needed.")
+                } else {
+                    (r.label, r.note)
+                };
+                LocalItem { id: r.id.into(), label: label.into(), note: note.into(), size_mb: r.size_mb, installed: layout.runtime_installed(r), wants_gpu: r.id == "cuda", replaced: false, family: None, imported: false }
+            })
             .collect(),
         models: local::MODELS
             .iter()
@@ -571,7 +579,7 @@ type Install = Box<dyn FnOnce(&AppHandle) -> Result<(), DownloadError> + Send>;
 
 fn plan(core: &Core, kind: Kind, id: &str) -> Result<(Vec<Fetch>, Option<Install>), String> {
     if cfg!(target_os = "linux") && matches!(kind, Kind::Runtime | Kind::Tunnel) {
-        return Err("The Linux CPU engine is built in. Tunnels are not included in this release.".into());
+        return Err("The Linux Whisper engine is built in. Tunnels are not included in this release.".into());
     }
     let layout = core.paths.layout.clone();
     let downloads = layout.root.join("downloads");

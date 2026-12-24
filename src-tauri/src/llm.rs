@@ -427,6 +427,13 @@ pub fn tidy_cancellable(app: &AppHandle, s: &Settings, recognized: &str, profile
         || cleaner_measured(app, s, false, profile, Some(recognized)))
 }
 
+/// A speculative pass must not train the estimator or log discarded partial dictations.
+pub(crate) fn tidy_early(app: &AppHandle, s: &Settings, recognized: &str, cancel: &CancellationToken) -> Tidied {
+    let _quiet = crate::diag::silence();
+    tidy_learning(&amber_core::estimate::Estimates::in_memory(), s, recognized, None, true, cancel,
+        || cleaner_measured(app, s, false, None, Some(recognized)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tidy_learning(estimates: &amber_core::estimate::Estimates, s: &Settings, recognized: &str, profile: Option<&Profile>, snippets: bool, cancel: &CancellationToken,
     make_cleaner: impl FnOnce() -> Result<(ChatCleaner, Option<amber_core::estimate::Route>), String>) -> Tidied {

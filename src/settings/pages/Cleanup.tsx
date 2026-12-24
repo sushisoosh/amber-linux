@@ -29,6 +29,11 @@ export function CleanupPage(p: PageProps) {
         >
           <Switch on={c.smart} disabled={p.settingsSaving} onChange={(v) => save((x) => (x.cleanup.smart = v))} />
         </Row>
+        {linux && c.smart && <Row label="Start cleanup during pauses" hint={`${c.engine === "server"
+          ? "Sends partial text to the cleanup server before Stop. Up to three extra requests may be billed, even if you cancel."
+          : "Uses this PC during longer pauses, which can compete with speech recognition."} Only with recognition in parts, not continuous Deepgram streaming or Testing. Resuming speech discards the draft. Keyword instructions wait for the full transcript.`}>
+          <Switch on={c.early} disabled={p.settingsSaving} onChange={(v) => save((x) => (x.cleanup.early = v))} />
+        </Row>}
       </Section>
       <Section title="Rule-based cleanup">
         <Row label="Remove filler words" hint="äh, ähm, öhm, hm … - by fixed rules, on this PC, instantly. Real words like “um” stay.">

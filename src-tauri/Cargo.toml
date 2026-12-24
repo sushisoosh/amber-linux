@@ -10,6 +10,11 @@ license.workspace = true
 name = "amber_pc_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+# Only the Linux desktop uses the in-process Whisper backend.
+vulkan = ["amber-inference/vulkan"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

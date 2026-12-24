@@ -160,8 +160,21 @@ export function App() {
   const save = useCallback(
     async (change: (s: Settings) => void) => {
       if (!latest.current) return false;
-      const next: Settings = structuredClone(latest.current);
+      const previous = latest.current;
+      const next: Settings = structuredClone(previous);
       change(next);
+      // Saves queue full snapshots. Mirror the backend's consent reset here so a second
+      // edit cannot restore the first account's live setting before its save returns.
+      const route = (s: Settings, purpose: "server" | "cleanup") => {
+        const c = s[purpose];
+        const account = s.connections.find((x) => x.id === c.connectionId);
+        const provider = account?.provider ?? c.provider;
+        const base = account?.baseUrl ?? (provider === "custom" ? c.baseUrl || s.server.baseUrl : "");
+        return JSON.stringify([c.connectionId, provider, base, c.model]);
+      };
+      if (next.engine !== previous.engine || route(previous, "server") !== route(next, "server")) next.server.live = "off";
+      if (!next.cleanup.smart || previous.cleanup.engine !== next.cleanup.engine || previous.cleanup.localModel !== next.cleanup.localModel
+        || route(previous, "cleanup") !== route(next, "cleanup")) next.cleanup.early = false;
       latest.current = next;
       setOv((o) => (o ? { ...o, settings: next } : o));
       const mine = ++saveSeq.current;

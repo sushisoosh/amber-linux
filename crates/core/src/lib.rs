@@ -9,6 +9,7 @@ pub mod cleanup_imports;
 pub mod commas;
 pub mod connections;
 pub mod control;
+pub mod deepgram_live;
 pub mod engine;
 pub mod estimate;
 pub mod gesture;

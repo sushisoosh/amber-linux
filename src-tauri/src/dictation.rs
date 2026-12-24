@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use amber_core::audio::{self, Rejected};
-use amber_core::engine::{CancellationToken, ErrorKind, provider_transcriber, TranscribeOptions, Transcriber};
-use amber_core::chunking::{self, ChunkPlanner, FrameVad, Parts};
+use amber_core::audio;
+use amber_core::engine::{CancellationToken, ErrorKind, provider_transcriber, SttError, TranscribeOptions, Transcriber};
+use amber_core::chunking::{self, ChunkPlanner, FrameVad, Mode, Parts};
 use amber_core::{estimate, local};
 use amber_core::settings::{EngineKind, Settings};
 use amber_core::text;
@@ -124,6 +124,10 @@ impl Dictation {
     /// Recording or working on the result.
     pub fn is_active(&self) -> bool {
         self.processing.load(Ordering::Acquire) || matches!(self.inner.lock().unwrap().phase, Phase::Recording | Phase::Transcribing | Phase::Inserting)
+    }
+
+    pub(crate) fn pipeline_busy(&self) -> bool {
+        !self.testing.load(Ordering::Acquire) && self.is_active()
     }
 
     /// Keep a new desktop recording from racing a user-requested model unload.
@@ -350,6 +354,8 @@ fn start_for_session(app: &AppHandle, command: bool, expected_session: Option<u6
         crate::notify(app, "Amber", "The previous dictation is still finishing. Wait for it to finish before recording again.");
         return;
     }
+    // Serialize the settings snapshot and transition to Recording with settings/key writes.
+    let credentials = core.credential_guard();
     let settings = core.settings();
     let session = {
         let mut inner = core.dictation.inner.lock().unwrap();
@@ -373,6 +379,7 @@ fn start_for_session(app: &AppHandle, command: bool, expected_session: Option<u6
         inner.stop_requested = false;
         inner.session
     };
+    drop(credentials);
     // The bubble answers at once; the microphone opens in the background.
     announce(app, Phase::Recording, None);
 
@@ -400,9 +407,16 @@ fn start_for_session(app: &AppHandle, command: bool, expected_session: Option<u6
                 // Cancelled while the microphone was opening.
                 return;
             }
-            if settings.engine == EngineKind::Local && settings.local.chunking && !settings.instructions.iter().any(|r| r.enabled) {
-                // An instruction belongs to the whole utterance, not the first audio chunk.
-                inner.chunks = ChunkJob::start(&app, &settings, recorder.shared_samples(), recorder.rate, inner.cancel.clone());
+            inner.chunks = ChunkJob::start(&app, &settings, recorder.shared_samples(), recorder.rate, inner.cancel.clone());
+            #[cfg(target_os = "linux")]
+            {
+                let message = match inner.chunks.as_ref().map(|job| job.mode) {
+                    Some(Mode::Deepgram) => "Live audio streaming to Deepgram.",
+                    Some(Mode::Chunks) if settings.engine == EngineKind::Server => "Live recognition: audio is sent to the server in parts.",
+                    Some(Mode::Chunks) => "Live recognition: processing speech at pauses on this PC.",
+                    _ => "Recognition will start after you stop.",
+                };
+                let _ = app.emit("dictation-state", StateEvent { state: Phase::Recording, message: Some(message.into()), expected_ms: None, command: false });
             }
             inner.recorder = Some(recorder);
             std::mem::take(&mut inner.stop_requested)
@@ -471,16 +485,18 @@ pub fn stop(app: &AppHandle) {
         // recognized.
         let stopped = Instant::now();
         let held_ms = started.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0);
-        let recording = recorder.finish();
-        let settings = core.settings();
-        let audio_ms = audio::duration_ms(recording.samples.len(), recording.rate);
-        let profile = program.as_deref().and_then(|p| amber_core::profiles::find(&settings.profiles, p));
-        let expected = expected_speech_ms(&core, &settings, audio_ms)
-            .saturating_add(crate::llm::expected_ms(&app, &settings, profile, None, estimate::predicted_chars(audio_ms)));
-        if !progress(&app, session, Some(expected), false) { return; }
-        // Waits for a part still being recognized; what is left after it is the tail.
-        let parts = chunks.map(ChunkJob::finish);
-        run(&app, session, recording, parts, target, program, asked, held_ms, stopped, &cancel);
+        let (recording, live) = recorder.finish_with(|| chunks.map(ChunkJob::finish).unwrap_or_default());
+        // Only batch mode needs a whole-recording estimate while preparing the audio.
+        // Live mode refines it below using the actual remaining speech.
+        if !live.parts.usable(recording.samples.len()) {
+            let settings = core.settings();
+            let audio_ms = audio::duration_ms(recording.samples.len(), recording.rate);
+            let profile = program.as_deref().and_then(|p| amber_core::profiles::find(&settings.profiles, p));
+            let expected = expected_speech_ms(&core, &settings, audio_ms)
+                .saturating_add(crate::llm::expected_ms(&app, &settings, profile, None, estimate::predicted_chars(audio_ms)));
+            if !progress(&app, session, Some(expected), false) { return; }
+        }
+        run(&app, session, recording, live, target, program, asked, held_ms, stopped, &cancel);
     });
 }
 
@@ -661,7 +677,7 @@ fn run(
     app: &AppHandle,
     session: u64,
     recording: capture::Recording,
-    parts: Option<Parts>,
+    live: LiveResult,
     target: Option<Target>,
     program: Option<String>,
     asked: Asked,
@@ -677,27 +693,19 @@ fn run(
     if recording.interrupted && recording.samples.is_empty() {
         return fail(app, session, "The microphone stopped delivering sound.".into(), true);
     }
-    let prepared = match audio::prepare(&recording.samples, recording.rate) {
-        Ok(p) => p,
-        Err(Rejected::Silence) => {
-            crate::diag::info(format!("nothing heard in {held_ms} ms"));
-            // Not worth a notification: the red bubble says enough.
-            return fail(app, session, "Nothing heard - is the right microphone selected?".into(), false);
-        }
-    };
-
-    // Recognized while speaking: only the tail after the last cut is left.
-    let parts = parts.filter(|p| p.usable(recording.samples.len()));
-    let tail = parts.as_ref().map(|p| audio::prepare(&recording.samples[p.cut_at..], recording.rate));
-    let speech_tail = matches!(&tail, Some(Ok(_)));
+    let LiveResult { parts, error, mut early, remote_cleanup: early_remote } = live;
+    let parts = parts.usable(recording.samples.len()).then_some(parts);
+    let spoken_ms = audio::duration_ms(recording.samples.len(), recording.rate);
+    // Successful parts have already passed speech detection and resampling. Don't redo
+    // that work for a whole ten-minute dictation just to recognize a short tail.
+    let start = parts.as_ref().map_or(0, |p| p.cut_at);
+    let remaining = audio::prepare(&recording.samples[start..], recording.rate).ok();
+    let speech_tail = parts.is_some() && remaining.is_some();
+    if speech_tail || parts.is_none() { early = None; }
 
     let profile = program.as_deref().and_then(|p| amber_core::profiles::find(&settings.profiles, p));
-    let cleanup_budget = crate::llm::expected_ms(app, &settings, profile, None, estimate::predicted_chars(prepared.spoken_ms));
-    let left_ms = match &tail {
-        Some(Ok(t)) => t.spoken_ms,
-        Some(Err(_)) => 0,
-        None => prepared.spoken_ms,
-    };
+    let cleanup_budget = crate::llm::expected_ms(app, &settings, profile, None, estimate::predicted_chars(spoken_ms));
+    let left_ms = remaining.as_ref().map_or(0, |p| p.spoken_ms);
     let expected = expected_speech_ms(&core, &settings, left_ms).saturating_add(cleanup_budget);
     if !progress(app, session, Some(expected), false) { return; }
     // Once ready, the actual route (including a previous model or a fallback) owns both the
@@ -706,19 +714,39 @@ fn run(
         progress(app, session, Some(core.estimates.expected_ms(route, left_ms).saturating_add(cleanup_budget)), false);
     };
 
-    let transcription_started = Instant::now();
-    let recognized = match (&parts, tail) {
-        (Some(p), Some(Ok(t))) => {
-            // The tail in the parts' language, with the text so far as its prompt.
-            let language = p.language.clone().unwrap_or_else(|| settings.language.clone());
-            let options = TranscribeOptions::new(&language, &chunking::prompt(&settings.vocabulary, &p.texts));
-            recognize(app, &settings, &t.wav, &options, t.spoken_ms, true, cancel, Some(&refine)).map(|(raw, engine, ms, timing)| (p.with_tail(Some(&raw)), engine, ms, timing))
+    let transcription_started = if parts.is_some() { stopped } else { Instant::now() };
+    let recognized = match (&parts, &remaining) {
+        (Some(p), Some(t)) => {
+            let options = part_options(&settings, p);
+            recognize(app, &settings, &t.wav, &options, t.spoken_ms, true, cancel, Some(&refine)).map(|(raw, engine, ms, timing)| {
+                let label = if engine == p.engine { engine } else { format!("{} + {engine}", p.engine) };
+                (p.with_tail(Some(&raw)), label, ms, timing)
+            })
         }
         // The tail held no speech: the parts are the whole dictation.
-        (Some(p), Some(Err(_))) => Ok((p.with_tail(None), p.engine.clone(), 0, None)),
-        _ => {
+        (Some(p), None) => Ok((p.with_tail(None), p.engine.clone(), 0, None)),
+        (None, Some(prepared)) => {
             let options = TranscribeOptions::new(&settings.language, &settings.vocabulary);
-            recognize(app, &settings, &prepared.wav, &options, prepared.spoken_ms, true, cancel, Some(&refine))
+            if let Some(e) = error.filter(|_| settings.engine == EngineKind::Server) {
+                // A live request may already have been billed. Never replay it to a server
+                // automatically or paste a partial transcript after a failed request.
+                if e.kind.service_unavailable() && settings.server.local_fallback && local_ready(&core, &settings) {
+                    let mut fallback = settings.clone();
+                    fallback.engine = EngineKind::Local;
+                    let result = recognize(app, &fallback, &prepared.wav, &options, spoken_ms, true, cancel, Some(&refine));
+                    unload_after_fallback(app);
+                    if result.is_ok() && !cancel.is_cancelled() {
+                        crate::notify(app, "Amber", "Live recognition failed. Recognized the entire recording on this PC instead.");
+                    }
+                    result
+                } else { Err(e.message) }
+            } else {
+                recognize(app, &settings, &prepared.wav, &options, spoken_ms, true, cancel, Some(&refine))
+            }
+        }
+        (None, None) => {
+            crate::diag::info(format!("nothing heard in {held_ms} ms"));
+            return fail(app, session, "Nothing heard - is the right microphone selected?".into(), false);
         }
     };
     if let Some(p) = &parts {
@@ -729,6 +757,8 @@ fn run(
         Ok(r) => r,
         Err(message) => {
             // Kept in memory for a few minutes: one click recognizes it again.
+            let retry = if parts.is_some() { audio::prepare(&recording.samples, recording.rate).ok() } else { remaining };
+            let Some(prepared) = retry else { return fail(app, session, message, true) };
             return fail_with(app, session, format!("{message} The recording is kept for ten minutes; use Recognize again."), true, || {
                 core.memory.keep_failed(prepared.wav, prepared.spoken_ms, program, settings.engine == EngineKind::Server);
             });
@@ -737,7 +767,7 @@ fn run(
     let transcription_ms = transcription_started.elapsed().as_millis() as u64;
     let recognized = text::clean(&raw);
     let copy_only = instruction_copy_only(&settings, &recognized);
-    if terminal(app, &settings, session, &recognized, program.as_deref(), &asked, target, prepared.spoken_ms) {
+    if terminal(app, &settings, session, &recognized, program.as_deref(), &asked, target, spoken_ms) {
         if core.dictation.phase() == Phase::Done {
             if let Some(timing) = recognition_timing { timing.learn(&core.estimates, cancel); }
         }
@@ -746,7 +776,10 @@ fn run(
     let cleanup_budget = crate::llm::expected_ms(app, &settings, profile, Some(&recognized), recognized.chars().count() as u64);
     if !progress(app, session, Some(cleanup_budget), false) { return; }
     let cleanup_started = Instant::now();
-    let crate::llm::Tidied { text: cleaned, skipped, remote: remote_cleanup, cleanup, route } = crate::llm::tidy_cancellable(app, &settings, &recognized, profile, true, cancel);
+    let crate::llm::Tidied { text: cleaned, skipped, remote, cleanup, route } = early
+        .and_then(|job| job.finish(&recognized))
+        .unwrap_or_else(|| crate::llm::tidy_cancellable(app, &settings, &recognized, profile, true, cancel));
+    let remote_cleanup = remote || early_remote;
     let speech_route = match &parts {
         Some(parts) if !speech_tail => parts.execution_route(None),
         Some(parts) => recognition_timing.as_ref().and_then(|timing| parts.execution_route(Some(&timing.route))),
@@ -754,7 +787,7 @@ fn run(
     };
     let execution = speech_route.map(|speech| amber_core::history::Execution { speech, cleanup: route });
     let timings = amber_core::history::Timings {
-        recording_ms: Some(audio::duration_ms(recording.samples.len(), recording.rate)),
+        recording_ms: Some(spoken_ms),
         transcription_ms,
         cleanup_ms: cleanup_started.elapsed().as_millis() as u64,
         processing_ms: stopped.elapsed().as_millis() as u64,
@@ -763,7 +796,7 @@ fn run(
     };
     if cancel.is_cancelled() { return; }
     if cleaned.is_empty() {
-        crate::diag::info(format!("{} ms of audio, nothing recognized", prepared.spoken_ms));
+        crate::diag::info(format!("{spoken_ms} ms of audio, nothing recognized"));
         return fail(app, session, "Nothing recognized.".into(), false);
     }
     if let Some(timing) = recognition_timing { timing.learn(&core.estimates, cancel); }
@@ -802,7 +835,7 @@ fn run(
         let message = result.message.clone();
         if keep_result(app, session, result, copy_only) {
             core.memory.remember(&core.settings(), &cleaned, program.as_deref().unwrap_or(""), &engine, false,
-                prepared.spoken_ms, stopped.elapsed().as_millis() as u64, Some(timings), Some(cleanup), execution);
+                spoken_ms, stopped.elapsed().as_millis() as u64, Some(timings), Some(cleanup), execution);
             crate::notify(app, "Amber", &message);
         }
         let _ = (recognize_ms, target);
@@ -826,7 +859,7 @@ fn run(
             return fail(app, session, format!("The shell instruction could not be copied: {e}"), true);
         }
         core.memory.remember(&core.settings(), &cleaned, program.as_deref().unwrap_or(""), &engine, false,
-            prepared.spoken_ms, stopped.elapsed().as_millis() as u64, Some(timings), Some(cleanup), execution);
+            spoken_ms, stopped.elapsed().as_millis() as u64, Some(timings), Some(cleanup), execution);
         let message = format!("{}Shell instruction copied for review. Amber did not paste it or press Enter.",
             skipped.map(|why| format!("{why} ")).unwrap_or_default());
         core.dictation.inner.lock().unwrap().phase = Phase::Done;
@@ -846,7 +879,7 @@ fn run(
         program.as_deref().unwrap_or(""),
         &engine,
         inserted,
-        prepared.spoken_ms,
+        spoken_ms,
         stopped.elapsed().as_millis() as u64,
         Some(timings),
         Some(cleanup),
@@ -860,7 +893,7 @@ fn run(
         Ok(how) => {
             crate::diag::info(format!(
                 "{what} · {} ms audio · {engine} {recognize_ms} ms · {how:?} into {}",
-                prepared.spoken_ms,
+                spoken_ms,
                 program.as_deref().unwrap_or("?")
             ));
             {
@@ -994,112 +1027,193 @@ fn instruction_copy_only(settings: &Settings, recognized: &str) -> bool {
         .is_some_and(|selected| selected.instruction.output == amber_core::instructions::InstructionOutput::Shell)
 }
 
-/// Watches the growing recording, cuts it at real pauses (`chunking::ChunkPlanner`) and
-/// recognizes each finished part in order, with the text so far as its prompt and the first
-/// part's language kept for the rest.
+#[derive(Default)]
+struct LiveResult {
+    parts: Parts,
+    error: Option<SttError>,
+    early: Option<EarlyCleanup>,
+    remote_cleanup: bool,
+}
+
+struct EarlyCleanup {
+    input: String,
+    cancel: CancellationToken,
+    handle: Option<std::thread::JoinHandle<crate::llm::Tidied>>,
+}
+
+impl Drop for EarlyCleanup {
+    fn drop(&mut self) { self.cancel.cancel(); }
+}
+
+impl EarlyCleanup {
+    fn finish(mut self, recognized: &str) -> Option<crate::llm::Tidied> {
+        if self.input != recognized || self.cancel.is_cancelled() { return None; }
+        self.handle.take()?.join().ok()
+    }
+}
+
+/// A single sequential reader per recording. Native streaming drains the microphone on
+/// Stop; chunked recognition leaves unsent samples to the ordinary final pass.
 struct ChunkJob {
+    #[cfg(target_os = "linux")]
+    mode: Mode,
     stop: Arc<AtomicBool>,
-    handle: std::thread::JoinHandle<Parts>,
+    handle: std::thread::JoinHandle<LiveResult>,
 }
 
 impl ChunkJob {
-    /// Only for models tuned to a short encoder context - a stock model works through 30 s
-    /// for any part, and parts would only make it slower. Judged by the model the server
-    /// actually runs, which may still be the previous one while the chosen one downloads.
     fn start(app: &AppHandle, settings: &Settings, samples: Arc<Mutex<Vec<f32>>>, rate: u32, cancel: CancellationToken) -> Option<ChunkJob> {
-        let model = app.state::<Core>().whisper.running_model().unwrap_or_else(|| settings.local.model.clone());
-        if !local::model(&model).is_some_and(|m| m.short_context) {
-            return None;
-        }
+        // Windows keeps serving the previous model while the selected one downloads.
+        #[cfg(not(target_os = "linux"))]
+        let running = app.state::<Core>().whisper.running_model().filter(|_| settings.engine == EngineKind::Local);
+        #[cfg(target_os = "linux")]
+        let running: Option<String> = None;
+        let mode = chunking::mode(settings, &app.state::<Core>().paths.layout, running.as_deref());
+        if mode == Mode::Off { return None; }
         let stop = Arc::new(AtomicBool::new(false));
         let (app, settings, flag) = (app.clone(), settings.clone(), stop.clone());
         let handle = std::thread::spawn(move || {
-            let mut planner = ChunkPlanner::new(rate, 4_000);
-            let mut vad = FrameVad::default();
-            let frame = planner.frame_samples();
-            let mut parts = Parts::default();
-            let mut pos = 0;
-            loop {
-                // The recording's buffer is emptied by the stop; reading past it means: done.
-                let Some(fresh) = ({
-                    let all = samples.lock().unwrap();
-                    all.get(pos..).map(|rest| rest[..rest.len() / frame * frame].to_vec())
-                }) else {
-                    return parts;
-                };
-                for f in fresh.chunks_exact(frame) {
-                    if flag.load(Ordering::SeqCst) || cancel.is_cancelled() {
-                        // Stopped: whatever is not recognized yet belongs to the tail.
-                        return parts;
-                    }
-                    pos += frame;
-                    let rms = audio::rms(f);
-                    let Some(cut) = planner.on_frame(pos, rms, vad.is_speech(rms)) else { continue };
-                    let Some(slice) = samples.lock().unwrap().get(cut.start..cut.end).map(<[f32]>::to_vec) else { return parts };
-                    let Ok(part) = audio::prepare(&slice, rate) else {
-                        // A cough, a breath: nothing to recognize, but the tail starts after it.
-                        parts.cut_at = cut.end;
-                        continue;
-                    };
-                    let language = parts.language.clone().unwrap_or_else(|| settings.language.clone());
-                    let options = TranscribeOptions::new(&language, &chunking::prompt(&settings.vocabulary, &parts.texts));
-                    // Asked for its language only until it is known - with no language set, or
-                    // several to choose among.
-                    let detect = options.fixed().is_none() && parts.language.is_none();
-                    // Match final recognition's language identity without ever including the
-                    // dynamic text prompt in a persisted route or changing chunk learning.
-                    let mut actual = settings.clone();
-                    actual.language = options.language.clone().unwrap_or_else(|| "auto".into());
-                    let result = transcriber(&app, &actual).and_then(|p| {
-                        parts.engine = p.label.clone();
-                        let r = if detect {
-                            p.transcriber.transcribe_detecting_cancellable(&part.wav, &options, &cancel)
-                        } else {
-                            p.transcriber.transcribe_cancellable(&part.wav, &options, &cancel).map(|t| (t, None))
-                        };
-                        r.map(|(text, detected)| (text, detected, p.estimate_route)).map_err(|e| e.message)
-                    });
-                    match result {
-                        Ok((text, detected, route)) => {
-                            parts.record_route(route);
-                            if detect {
-                                parts.language = chunking::part_language(detected.as_deref(), &options.among());
-                            }
-                            // Cleaned right away: the next part's prompt must not carry
-                            // Whisper's "[Musik]" or invented credits.
-                            parts.texts.push(text::clean(&text));
-                            parts.cut_at = cut.end;
-                        }
-                        Err(e) => {
-                            crate::diag::warn(format!("a part failed ({e}), the whole recording will be recognized"));
-                            parts.failed = true;
-                            return parts;
-                        }
-                    }
-                }
-                if flag.load(Ordering::SeqCst) || cancel.is_cancelled() {
-                    return parts;
-                }
-                std::thread::sleep(Duration::from_millis(150));
+            let mut live = LiveResult::default();
+            let result = if mode == Mode::Deepgram {
+                stream_deepgram(&app, &settings, &samples, rate, &flag, &cancel, &mut live.parts)
+            } else {
+                recognize_chunks(&settings, &samples, rate, &flag, &cancel, &mut live,
+                    |actual| transcriber(&app, actual),
+                    |input, token| {
+                        let (app, settings) = (app.clone(), settings.clone());
+                        std::thread::spawn(move || crate::llm::tidy_early(&app, &settings, &input, &token))
+                    })
+            };
+            if let Err(e) = result {
+                live.parts.failed = true;
+                live.early = None;
+                live.error = Some(e);
             }
+            live
         });
-        Some(ChunkJob { stop, handle })
+        Some(ChunkJob {
+            #[cfg(target_os = "linux")]
+            mode,
+            stop, handle,
+        })
     }
 
-    /// The parts recognized until now - waits for one still being recognized.
-    fn finish(self) -> Parts {
+    fn finish(self) -> LiveResult {
         self.stop.store(true, Ordering::SeqCst);
-        self.handle.join().unwrap_or_else(|_| {
-            let mut parts = Parts::default();
-            parts.failed = true;
-            parts
+        self.handle.thread().unpark();
+        self.handle.join().unwrap_or_else(|_| LiveResult {
+            error: Some(live_error("Live recognition stopped unexpectedly.".into())), ..Default::default()
         })
     }
 
     /// The recording was thrown away: the job stops at the next frame, nobody waits for it.
     fn abandon(self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.handle.thread().unpark();
     }
+}
+
+fn live_error(message: String) -> SttError {
+    SttError::new(ErrorKind::Server, message, "live recognition failed")
+}
+
+/// Read the stop marker before the buffer. Seeing Stop guarantees the last callback
+/// already finished, so an empty read really is the end of the stream.
+fn stream_audio(samples: &Mutex<Vec<f32>>, pos: &mut usize, rate: u32, stop: &AtomicBool) -> Option<Vec<f32>> {
+    let stopped = stop.load(Ordering::Acquire);
+    let all = samples.lock().unwrap();
+    if stopped && *pos == all.len() { return None; }
+    let end = (*pos + (rate as usize / 10).max(1)).min(all.len());
+    let fresh = all[*pos..end].to_vec();
+    *pos = end;
+    Some(fresh)
+}
+
+fn stream_deepgram(app: &AppHandle, s: &Settings, samples: &Mutex<Vec<f32>>, rate: u32, stop: &AtomicBool,
+    cancel: &CancellationToken, parts: &mut Parts) -> Result<(), SttError> {
+    let target = amber_core::connections::resolve_speech(s).map_err(live_error)?;
+    let key = crate::connections::key_for(&app.state::<Core>(), &target).map_err(live_error)?;
+    let mut pos = 0;
+    let text = amber_core::deepgram_live::stream(&key, &s.server.model, &s.language, rate, cancel,
+        || stream_audio(samples, &mut pos, rate, stop))?;
+    let all = samples.lock().unwrap();
+    if !stop.load(Ordering::Acquire) || pos != all.len() {
+        return Err(live_error("Deepgram stopped before the end of the recording.".into()));
+    }
+    if !audio::has_speech(&all, rate) {
+        return Err(live_error("Nothing heard - is the right microphone selected?".into()));
+    }
+    parts.engine = format!("Deepgram {} (streaming)", s.server.model);
+    parts.cut_at = pos;
+    parts.texts.push(text);
+    // Streaming has no comparable batch upload or remaining-audio estimator route.
+    Ok(())
+}
+
+fn part_options(settings: &Settings, parts: &Parts) -> TranscribeOptions {
+    let language = parts.language.as_deref().unwrap_or(&settings.language);
+    // Do not forward previous text as a prompt to a hosted speech API.
+    let prompt = if settings.engine == EngineKind::Local { chunking::prompt(&settings.vocabulary, &parts.texts) }
+        else { settings.vocabulary.clone() };
+    TranscribeOptions::new(language, &prompt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recognize_chunks(settings: &Settings, samples: &Mutex<Vec<f32>>, rate: u32, stop: &AtomicBool,
+    cancel: &CancellationToken, live: &mut LiveResult, pick: impl Fn(&Settings) -> Result<Picked, String>,
+    speculate: impl Fn(String, CancellationToken) -> std::thread::JoinHandle<crate::llm::Tidied>) -> Result<(), SttError> {
+    let mut planner = ChunkPlanner::new(rate, 4_000);
+    let mut vad = FrameVad::default();
+    let frame = planner.frame_samples();
+    let parts = &mut live.parts;
+    let (mut pos, mut attempts, mut considered) = (0, 0, 0);
+    while !stop.load(Ordering::Acquire) && !cancel.is_cancelled() {
+        let fresh = {
+            let all = samples.lock().unwrap();
+            all[pos..].to_vec()
+        };
+        for f in fresh.chunks_exact(frame) {
+            if stop.load(Ordering::Acquire) || cancel.is_cancelled() { return Ok(()); }
+            pos += frame;
+            let rms = audio::rms(f);
+            let speech = vad.is_speech(rms);
+            if speech { live.early = None; }
+            let Some(cut) = planner.on_frame(pos, rms, speech) else { continue };
+            let slice = samples.lock().unwrap()[cut.start..cut.end].to_vec();
+            let Ok(part) = audio::prepare(&slice, rate) else { continue };
+            let options = part_options(settings, parts);
+            let mut actual = settings.clone();
+            actual.language = options.language.clone().unwrap_or_else(|| "auto".into());
+            let picked = pick(&actual).map_err(live_error)?;
+            cancel.check()?;
+            let (raw, detected) = if options.fixed().is_none() && parts.language.is_none() {
+                picked.transcriber.transcribe_detecting_cancellable(&part.wav, &options, cancel)?
+            } else {
+                (picked.transcriber.transcribe_cancellable(&part.wav, &options, cancel)?, None)
+            };
+            cancel.check()?;
+            if detected.is_some() { parts.language = chunking::part_language(detected.as_deref(), &options.among()); }
+            parts.record_route(picked.estimate_route);
+            parts.engine = picked.label;
+            parts.texts.push(text::clean(&raw));
+            parts.cut_at = cut.end;
+        }
+        // Never start paid work on a stale pause after falling behind the microphone.
+        if settings.cleanup.early && attempts < 3 && planner.paused() && considered < parts.cut_at
+            && samples.lock().unwrap().len() < pos + frame && !stop.load(Ordering::Acquire) && !cancel.is_cancelled() {
+            considered = parts.cut_at;
+            let input = text::clean(&parts.with_tail(None));
+            if chunking::can_clean_early(settings, &input) {
+                attempts += 1;
+                live.remote_cleanup |= settings.cleanup.engine == EngineKind::Server;
+                let token = cancel.child();
+                let handle = speculate(input.clone(), token.clone());
+                live.early = Some(EarlyCleanup { input, cancel: token, handle: Some(handle) });
+            }
+        }
+        std::thread::park_timeout(Duration::from_millis(60));
+    }
+    Ok(())
 }
 
 /// An engine ready for one request, with the names it is logged and measured under.
@@ -1139,7 +1253,10 @@ fn expected_speech_ms(core: &Core, settings: &Settings, audio_ms: u64) -> u64 {
 }
 
 pub(crate) fn local_estimate(settings: &Settings, model: &str, onnx: bool) -> estimate::Route {
-    let runtime = if onnx { "onnx-cpu" } else if cfg!(target_os = "linux") { "cpu" } else { &settings.local.runtime };
+    #[cfg(target_os = "linux")]
+    let runtime = if onnx { "onnx-cpu" } else { crate::whisper::WHISPER_RUNTIME };
+    #[cfg(not(target_os = "linux"))]
+    let runtime = if onnx { "onnx-cpu" } else { &settings.local.runtime };
     let mut threads = if onnx { 0 } else if settings.local.threads == 0 { local::default_threads() } else { settings.local.threads };
     if !onnx && cfg!(target_os = "linux") {
         threads = threads.min(std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1)).max(1);
@@ -1386,6 +1503,86 @@ mod windows_whisper_tests;
 #[cfg(test)]
 mod testing_tests {
     use super::*;
+
+    #[test]
+    fn stream_drains_the_exact_last_samples_before_finalizing() {
+        let samples = Mutex::new(vec![0.1, 0.2]);
+        let stop = AtomicBool::new(false);
+        let mut pos = 0;
+        assert_eq!(stream_audio(&samples, &mut pos, 20, &stop), Some(vec![0.1, 0.2]));
+        assert_eq!(stream_audio(&samples, &mut pos, 20, &stop), Some(vec![]));
+        samples.lock().unwrap().extend([0.3, 0.4, 0.5]);
+        stop.store(true, Ordering::Release);
+        assert_eq!(stream_audio(&samples, &mut pos, 20, &stop), Some(vec![0.3, 0.4]));
+        assert_eq!(stream_audio(&samples, &mut pos, 20, &stop), Some(vec![0.5]));
+        assert_eq!(stream_audio(&samples, &mut pos, 20, &stop), None);
+    }
+
+    #[test]
+    fn early_cleanup_reuses_only_an_uncancelled_exact_match() {
+        let draft = |cancel| EarlyCleanup {
+            input: "first sentence".into(), cancel,
+            handle: Some(std::thread::spawn(|| crate::llm::Tidied { text: "First sentence.".into(),
+                remote: true, skipped: None, cleanup: Default::default(), route: None })),
+        };
+        let cancel = CancellationToken::default();
+        assert_eq!(draft(cancel.child()).finish("first sentence").unwrap().text, "First sentence.");
+        assert!(draft(cancel.child()).finish("first sentence plus more").is_none());
+        let pending = draft(cancel.child());
+        cancel.cancel();
+        assert!(pending.finish("first sentence").is_none());
+    }
+
+    #[test]
+    fn live_worker_recognizes_before_stop_and_cancels_stale_cleanup() {
+        struct Fake;
+        impl Transcriber for Fake {
+            fn transcribe(&self, wav: &[u8], _: &TranscribeOptions) -> Result<String, SttError> {
+                assert_eq!(amber_core::engine::wav_ms(wav), 5230);
+                Ok("First sentence.".into())
+            }
+        }
+        let mut s = Settings::default().for_linux(false);
+        s.engine = EngineKind::Server;
+        s.server.live = Mode::Chunks;
+        s.cleanup.smart = true;
+        s.cleanup.early = true;
+        s.cleanup.engine = EngineKind::Server;
+        let samples = Arc::new(Mutex::new(vec![0.3; 5 * 16_000]));
+        samples.lock().unwrap().extend(vec![0.0; 16_000]);
+        let flag = Arc::new(AtomicBool::new(false));
+        let stop = flag.clone();
+        let cancel = CancellationToken::default();
+        let parent = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut live = LiveResult::default();
+            recognize_chunks(&s, &samples, 16_000, &stop, &parent, &mut live, |settings| {
+                let mut p = picked(settings, "fake", "test", 1);
+                p.transcriber = Box::new(Fake);
+                Ok(p)
+            }, |input, token| {
+                tx.send((input, token)).unwrap();
+                std::thread::spawn(|| crate::llm::Tidied { text: "Stale result".into(), skipped: None,
+                    remote: true, cleanup: Default::default(), route: None })
+            }).unwrap();
+            assert!(part_options(&s, &live.parts).prompt.is_none());
+            live
+        });
+        let received = rx.recv_timeout(Duration::from_secs(5));
+        flag.store(true, Ordering::Release);
+        worker.thread().unpark();
+        let live = worker.join().unwrap();
+        let (input, token) = received.unwrap();
+        assert_eq!(input, "First sentence.");
+        assert!(live.remote_cleanup);
+        let full = live.parts.with_tail(Some("Another sentence."));
+        assert!(live.early.unwrap().finish(&full).is_none());
+        assert!(token.is_cancelled() && !cancel.is_cancelled());
+        let other = cancel.child();
+        cancel.cancel();
+        assert!(other.is_cancelled());
+    }
 
     fn picked(settings: &Settings, runtime: &str, model: &str, threads: u32) -> Picked {
         picked_local(crate::whisper::Served {

@@ -5,7 +5,7 @@ and copy it into another application, with optional cleanup and guarded X11 past
 This is an independent port of [Amber for Windows](https://github.com/EinFabo/amberpc),
 originally created by [EinFabo](https://github.com/EinFabo), not an official upstream release.
 
-**Preview:** targets x86_64 Linux with CPU inference. X11 and Wayland have different
+**Preview:** targets x86_64 Linux with CPU inference by default. X11 and Wayland have different
 capabilities; real-desktop validation is still required. There are no published Linux
 desktop releases in this repository yet.
 
@@ -121,7 +121,7 @@ changes may work for this session without surviving a restart.
 ## Linux Desktop Support
 
 The preview targets **x86_64 Linux on Arch/i3, GNOME, and KDE**, not every distribution
-or Windows feature parity. GPU acceleration, ARM, Flatpak, and AppImage are deferred.
+or Windows feature parity. ARM, Flatpak, and AppImage are deferred.
 
 | Capability | X11 | Wayland |
 |---|---|---|
@@ -217,7 +217,7 @@ Windows and standalone-server code does not imply Linux desktop support for thos
 
 | Engine | Where your voice goes | Notes |
 |---|---|---|
-| Whisper, CPU | stays on this PC | Built-in inference; download or import model weights |
+| Whisper, CPU or optional Vulkan build | stays on this PC | Built-in inference; download or import model weights |
 | Parakeet, CPU | stays on this PC | v3 int8: 25 languages including German; v2 int8: English only |
 | Moonshine, CPU | stays on this PC | Tiny/Base int8, English only; long recordings are chunked |
 | Groq | Groq | Whisper presets; provider account and API key required |
@@ -229,9 +229,40 @@ Windows and standalone-server code does not imply Linux desktop support for thos
 | Own server | your configured endpoint | Compatible `POST /v1/audio/transcriptions` API; HTTPS required except for literal loopback IPs |
 
 Whisper inference is built in; download or import its model weights. Parakeet and
-Moonshine also need the verified ONNX Runtime offered during setup. With streaming
-chunking active, finished parts are recognized at pauses while you keep speaking.
-Testing and enabled keyword instructions process complete recordings instead.
+Moonshine also need the verified ONNX Runtime offered during setup.
+
+### Recognize while speaking
+
+**Engine > Recognize while speaking** overlaps recognition with recording. Amber still
+delivers one final result, never partial text. With recognition in parts, Amber looks
+for about 450 ms of silence after 4 seconds and cuts near a quiet point at 25 seconds
+if necessary. It finishes in-flight work and recognizes any remaining speech after Stop.
+Short recordings may have no live parts. Chunk boundaries can affect accuracy.
+
+- **Local:** enabled by default for FUTO Base/Small, ACFT Large v3 Turbo, Parakeet and
+  Moonshine (including ONNX imports). Full-context Whisper still runs after Stop.
+- **Server:** defaults to **After Stop**. **Live at pauses** sends separate requests to
+  dedicated speech providers or your own compatible server, not audio chat models.
+  Changing the engine, account, endpoint or speech model resets this opt-in.
+- **Deepgram streaming:** optional for Nova-3. Sends continuous mono PCM, including
+  silence, to Deepgram over a secure WebSocket. Auto/multiple languages use multilingual
+  mode. Cleanup waits for the final transcript. Upload format settings apply to batch
+  requests only.
+- **Cleanup > Start cleanup during pauses:** optional for recognition in parts. After a
+  longer pause Amber can start smart cleanup on the text so far, at most three times per
+  dictation. It discards the draft if speech resumes and only reuses an exact match.
+  Snippets and keyword instructions are handled on the complete transcript.
+
+**Privacy and cost:** these two independent server opt-ins can transmit audio or partial
+text **before Stop**, including on cancelled runs. Cancelling cannot recall data or
+charges. Multiple requests and minimum billing increments can increase cost. A failed
+live request is not automatically replayed to a server. Service outages can use the
+configured local fallback. Testing and manual retries use whole recordings. Finish or
+cancel dictation before changing recognition, cleanup or credentials.
+
+Recorder shows the selected mode during recording. With history enabled, look for
+**Live chunking: remaining work only** to confirm actual use. Measured wait excludes
+work completed before Stop; paste time is separate.
 
 <details>
 <summary>Tinfoil setup and verification limits</summary>
@@ -503,8 +534,8 @@ email. Rule prompts are ordinary settings, not secret storage.
 Rules require both their own Enabled switch and global smart cleanup.
 Matching happens before filler cleanup: `please bash...`,
 `bashful...` and quoted keywords do not trigger the Bash rule. Failure keeps the original
-request, including its keyword. Enabled rules defer streaming chunks so they apply once to
-the complete utterance. Testing/replay and the explicit preview support them.
+request, including its keyword. Rules apply once after live parts have been joined,
+not separately to each part. Testing/replay and the explicit preview support them.
 Ordinary cleanup retains its existing meaning-preservation checks.
 
 </details>
@@ -568,6 +599,14 @@ npm run app
 `npm run dev` starts **only** the frontend, without the desktop backend. On Arch, the
 package helper installs build/test dependencies but builds in a separate staging directory;
 run `npm ci` in this checkout before developing here.
+
+For optional **Linux Whisper GPU acceleration**, build with a recent Vulkan SDK
+(headers, loader and `glslc`), for example `npm run app -- --features vulkan` or
+`npm run app:build -- --features vulkan --bundles deb`. This build requires
+`libvulkan.so.1` at startup and a compatible Vulkan driver for acceleration. The
+`vulkan-requested` runtime label reports a request, not measured GPU use: whisper.cpp
+can fall back to CPU. Parakeet, Moonshine and local cleanup remain CPU-only. Ordinary
+builds require no Vulkan SDK.
 
 For source checks:
 

@@ -1,4 +1,4 @@
-//! Linux local recognition uses the shared in-process CPU engine, with no helper process
+//! Linux local recognition uses the shared in-process engines, with no helper process
 //! or listening socket. All loading/inference methods run on the existing blocking paths.
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -8,6 +8,11 @@ use amber_core::imports;
 use amber_inference::Speech;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
+
+// The server can enable Vulkan in our shared dependency without opting this app in.
+// whisper.cpp can use CPU even when asked for a GPU, so this is a request, not a device.
+const VULKAN_REQUESTED: bool = cfg!(feature = "vulkan");
+pub(crate) const WHISPER_RUNTIME: &str = if VULKAN_REQUESTED { "vulkan-requested" } else { "cpu" };
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -99,7 +104,7 @@ impl Whisper {
             return Err(message);
         }
         if let Some(speech) = self.onnx.get() { speech.unload(); }
-        let speech = self.speech.get_or_init(|| Arc::new(Speech::new(layout.root.join("models"), settings.threads, false)));
+        let speech = self.speech.get_or_init(|| Arc::new(Speech::new(layout.root.join("models"), settings.threads, VULKAN_REQUESTED)));
         speech.set_threads(settings.threads);
         if !speech.is_ready(&model.id) {
             self.set_status(app, Status::of("starting", Some(format!("Loading {}...", model.label))));
@@ -109,10 +114,11 @@ impl Whisper {
             transcriber: speech.engine_model(model.clone())?, owner: Owner::Whisper(speech.clone()),
             changes: self.changes.clone(), threads: settings.threads, model: model.id.clone(),
         });
-        self.set_status(app, Status::of("ready", Some(format!("{} on CPU (built in)", model.label))));
+        let backend = if VULKAN_REQUESTED { "(Vulkan requested; CPU fallback possible)" } else { "on CPU (built in)" };
+        self.set_status(app, Status::of("ready", Some(format!("{} {backend}", model.label))));
         let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
         let threads = if settings.threads == 0 { amber_core::local::default_threads() } else { settings.threads }.min(cores).max(1);
-        Ok(Served { transcriber, runtime: "cpu".into(), model: model.id.into(), threads })
+        Ok(Served { transcriber, runtime: WHISPER_RUNTIME.into(), model: model.id.into(), threads })
     }
 
     pub fn remove_imported(&self, app: &tauri::AppHandle, removal: imports::Removal<'_>) -> Result<(), String> {
@@ -134,7 +140,7 @@ impl Whisper {
     }
 
     pub fn stop_runtime(&self, app: &tauri::AppHandle, runtime: &str) {
-        if runtime == "cpu" || runtime == "onnx-cpu" {
+        if runtime == "cpu" || runtime == WHISPER_RUNTIME || runtime == "onnx-cpu" {
             self.stop(app);
         }
     }

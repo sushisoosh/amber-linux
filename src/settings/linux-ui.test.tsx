@@ -285,7 +285,7 @@ test("stale history loads cannot resurrect deleted rows or overwrite a newer suc
 
 const settings: Settings = {
   engine: "server", local: { runtime: "cpu", model: "tiny", threads: 0, keepLoaded: false, chunking: false },
-  server: { connectionId: null, provider: "custom", baseUrl: "https://speech.example/v1", model: "whisper", uploadFormat: "wav", localFallback: false },
+  server: { connectionId: null, provider: "custom", baseUrl: "https://speech.example/v1", model: "whisper", uploadFormat: "wav", localFallback: false, live: "off" },
   connections: [], instructions: [],
   language: "en", vocabulary: "", microphone: "", hotkey: { dictate: "Super+KeyD", mode: "toggle", toggleBubble: "" },
   bubble: { visibility: "hidden", edge: "left", y: 0.5, monitor: "", size: 64, opacity: 1, hiddenIn: [], hideFullscreen: false },
@@ -297,7 +297,7 @@ const settings: Settings = {
   terminal: { enabled: true, automatic: true, safeMode: true, runCommands: false, hotkey: "Ctrl+KeyT", prefixes: [] },
   cleanup: {
     connectionId: null,
-    smart: true, engine: "local", fillers: true, spokenPunctuation: false, germanCommas: false,
+    smart: true, early: false, engine: "local", fillers: true, spokenPunctuation: false, germanCommas: false,
     localRuntime: "cpu", localModel: "cleanup", provider: "custom", baseUrl: "", model: "cleanup",
   },
 };
@@ -739,6 +739,26 @@ test("Linux cleanup describes CPU execution while Windows keeps GPU wording", ()
   assert.match(render(CleanupPage, props("windows")), /on your GPU/);
 });
 
+test("Live audio and early text have separate consent and Deepgram streaming requires Nova-3", () => {
+  const p = props();
+  const ordinary = render(EnginePage, p);
+  assert.match(ordinary, /After Stop \(default\)/);
+  assert.match(ordinary, /Cancelling cannot recall uploads/);
+  assert.match(ordinary, /Live at pauses/);
+  assert.doesNotMatch(ordinary, /Deepgram streaming/);
+  p.s.server.provider = p.ov.providers[0].id = "deepgram";
+  p.ov.providers[0].models = [{ id: "nova-3", label: "Nova-3", note: "" }];
+  p.s.server.model = "nova-3";
+  p.s.server.live = "deepgram";
+  assert.match(render(EnginePage, p), /continuous mono PCM audio/);
+  p.s.cleanup.engine = "server";
+  assert.match(render(CleanupPage, p), /Up to three extra requests may be billed/);
+  assert.match(render(Recorder, p), /deepgram while recording/);
+  p.s.server.model = "other";
+  p.s.server.live = "off";
+  assert.doesNotMatch(render(EnginePage, p), /Deepgram streaming/);
+});
+
 test("Cleanup starts with one explicit smart-cleanup toggle above the independent rules", () => {
   for (const platform of ["linux", "windows"] as const) {
     const p = props(platform);
@@ -1057,8 +1077,12 @@ test("An installed ONNX model exposes runtime repair and does not offer irreleva
     if (initial === null && !suppliedInfo) { suppliedInfo = true; return useState(info); }
     return useState(initial);
   }) as typeof React.useState);
-  const p = props("linux", { engine: "local", local: { ...settings.local, model: "parakeet-v3-int8" } });
+  const p = props("linux", { engine: "local", local: { ...settings.local, model: "parakeet-v3-int8", chunking: true } });
   const html = render(EnginePage, p);
+  assert.match(html, /Live: recognizes finished parts/);
+  suppliedInfo = false;
+  p.s.local.model = "base-q5_1";
+  assert.match(render(EnginePage, p), /Full-context Whisper runs after Stop/);
   assert.match(html, /Model library/);
   assert.match(html, />Install runtime</);
   assert.match(html, /119 MiB extra download/);

@@ -119,13 +119,20 @@ impl Recorder {
         self.samples.clone()
     }
 
-    pub fn finish(mut self) -> Recording {
+    pub fn finish(self) -> Recording {
+        self.finish_with(|| ()).0
+    }
+
+    /// Stop the device first, then let a streaming reader flush every last sample before
+    /// taking ownership of the buffer. No second copy of a long recording is needed.
+    pub fn finish_with<T>(mut self, flush: impl FnOnce() -> T) -> (Recording, T) {
         let _ = self.stop.send(());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        let result = flush();
         let samples = std::mem::take(&mut *self.samples.lock().unwrap());
-        Recording { samples, rate: self.rate, interrupted: self.failed.load(Ordering::Relaxed) }
+        (Recording { samples, rate: self.rate, interrupted: self.failed.load(Ordering::Relaxed) }, result)
     }
 }
 

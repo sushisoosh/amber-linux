@@ -29,7 +29,7 @@ export function EnginePage(p: PageProps) {
       <div className="cards">
         <button className={`card ${s.engine === "local" ? "on" : ""}`} onClick={() => save((x) => (x.engine = "local"))}>
           <div className="title">On this PC</div>
-          <div className="hint">{linux ? "Whisper, Parakeet or Moonshine on your CPU. Recognition works offline after setup." : "Whisper on CPU or NVIDIA GPU; Parakeet and Moonshine on CPU. Private, offline after setup."}</div>
+          <div className="hint">{linux ? "Whisper on CPU by default, with optional Vulkan builds. Parakeet and Moonshine run on CPU. Offline after setup." : "Whisper on CPU or NVIDIA GPU; Parakeet and Moonshine on CPU. Private, offline after setup."}</div>
         </button>
         <button className={`card ${s.engine === "server" ? "on" : ""}`} onClick={() => save((x) => (x.engine = "server"))}>
           <div className="title">Server with API key</div>
@@ -98,9 +98,11 @@ function Vocabulary({ value, onSave }: { value: string; onSave: (v: string) => v
 
 type ModelView = "recommended" | "whisper" | "parakeet" | "moonshine" | "installed" | "imported";
 
+const tunedWhisper = ["futo-multilingual-74", "futo-multilingual-244", "acft-large-v3-turbo-q8_0"];
+
 export function visibleSpeechModels(models: LocalItem[], view: ModelView, selected: string): LocalItem[] {
   return models.filter((m) => m.id === selected || (view === "installed" ? m.installed : view === "imported" ? m.imported : view === "recommended"
-    ? ["futo-multilingual-74", "futo-multilingual-244", "acft-large-v3-turbo-q8_0"].includes(m.id)
+    ? tunedWhisper.includes(m.id)
     : m.family === view));
 }
 
@@ -117,6 +119,7 @@ function LocalEngine(p: PageProps) {
   const st = info.status;
   const selected = info.models.find((m) => m.id === s.local.model);
   const onnx = selected?.family === "parakeet" || selected?.family === "moonshine";
+  const liveCapable = onnx || tunedWhisper.includes(s.local.model);
   return (
     <>
       <Section title="Model library">
@@ -172,7 +175,7 @@ function LocalEngine(p: PageProps) {
         <Row label={`Selected: ${selected?.label ?? s.local.model}`} hint={onnx ? "Runs on the CPU using ONNX Runtime. The Whisper runtime choice does not apply." : selected?.note} />
         {s.local.runtime === "cpu" && info.models.find((m) => m.id === s.local.model)?.wantsGpu && (
           <div className="row">
-            <div className="note">This model is slow on a CPU - expect several seconds per sentence.</div>
+            <div className="note">This model can take several seconds per sentence on CPU.</div>
           </div>
         )}
         <Row label={<StatusLabel status={st} />} hint={st.message ?? undefined}>
@@ -184,9 +187,12 @@ function LocalEngine(p: PageProps) {
         </Row>
         <Row
           label="Recognize while speaking"
-          hint="Long dictations are cut at pauses and recognized part by part while you keep talking - after you stop, only the last part is left to wait for."
+          hint={!liveCapable
+            ? "Unavailable for this model. Full-context Whisper runs after Stop. Choose FUTO, ACFT, Parakeet or Moonshine for live recognition."
+            : s.local.chunking ? "Live: recognizes finished parts at pauses after 4 seconds. Only the remaining audio and final cleanup need to finish after Stop."
+            : "Off: recognizes the entire recording after Stop."}
         >
-          <Switch on={s.local.chunking} onChange={(v) => save((x) => (x.local.chunking = v))} />
+          <Switch on={s.local.chunking && liveCapable} disabled={p.settingsSaving || !liveCapable} onChange={(v) => save((x) => (x.local.chunking = v))} />
         </Row>
         {!onnx && <Row label="CPU threads" hint="Automatic uses half of your processor's threads.">
           <select value={s.local.threads} onChange={(e) => save((x) => (x.local.threads = Number(e.target.value)))}>
@@ -221,6 +227,8 @@ function ServerEngine(p: PageProps) {
   if (!provider) return <Section title="Server"><ConnectionChoice {...p} purpose="speech" /><Row label="Connection unavailable" hint="Select a saved speech connection or Provider default. Amber will not silently use a different provider." /></Section>;
 
   const custom = provider.id === "custom";
+  const canChunk = custom || provider.models.length > 0;
+  const native = provider.id === "deepgram" && s.server.model === "nova-3";
 
   const runTest = async () => {
     const mine = ++testGeneration.current;
@@ -286,6 +294,18 @@ function ServerEngine(p: PageProps) {
         )}
       </Row>}
       {!connection && <CredentialLink provider={provider} go={go} />}
+      <Row label="Recognize while speaking" hint={!canChunk
+        ? "Unavailable for audio chat models. Recognition starts after Stop."
+        : "Live modes send audio before Stop. Cancelling cannot recall uploads. Each part can incur a separate charge, and words at cuts may change. Changing provider, connection or model resets this choice. Testing always uses complete recordings."}>
+        <select aria-label="Recognize while speaking" value={s.server.live} disabled={!canChunk || p.settingsSaving || !s.server.model.trim()}
+          onChange={(e) => save((x) => (x.server.live = e.target.value as typeof s.server.live))}>
+          <option value="off">After Stop (default)</option>
+          {canChunk && <option value="chunks">Live at pauses</option>}
+          {native && <option value="deepgram">Deepgram streaming</option>}
+        </select>
+      </Row>
+      {s.server.live === "chunks" && <Row label="Live at pauses" hint="After 4 seconds Amber looks for pauses and sends finished parts, up to 25 seconds each. It sends the remaining speech after Stop, then pastes one final result if enabled." />}
+      {s.server.live === "deepgram" && native && <Row label="Deepgram streaming" hint="Sends continuous mono PCM audio, including silence, over a secure WebSocket. Any or multiple languages use Nova-3 multilingual mode, not recorded-audio detection. Cleanup waits for the final transcript. Audio upload below applies only to Testing and manual retries." />}
       <Row label="Audio upload" hint="WAV is lossless. Ogg Opus uses lossy voice compression at about 32 kbps: smaller uploads, but recognition may change. Only server recognition is compressed; local recognition, fallback and retained test recordings keep the original WAV. No automatic retry with another format.">
         <select aria-label="Audio upload" value={s.server.uploadFormat} onChange={(e) => save((x) => (x.server.uploadFormat = e.target.value as "wav" | "opus"))}>
           <option value="wav">WAV (lossless, default)</option>

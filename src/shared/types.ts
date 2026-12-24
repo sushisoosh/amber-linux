@@ -62,7 +62,7 @@ export type TerminalMode = "default" | "off" | "auto" | "bash" | "powershell";
 export interface Settings {
   engine: EngineKind;
   local: { runtime: string; model: string; threads: number; keepLoaded: boolean; chunking: boolean };
-  server: { connectionId: string | null; provider: string; baseUrl: string; model: string; uploadFormat: "wav" | "opus"; localFallback: boolean };
+  server: { connectionId: string | null; provider: string; baseUrl: string; model: string; uploadFormat: "wav" | "opus"; localFallback: boolean; live: "off" | "chunks" | "deepgram" };
   connections: Connection[];
   language: string;
   vocabulary: string;
@@ -99,6 +99,7 @@ export interface Settings {
     spokenPunctuation: boolean;
     germanCommas: boolean;
     smart: boolean;
+    early: boolean;
     engine: EngineKind;
     localRuntime: string;
     localModel: string;

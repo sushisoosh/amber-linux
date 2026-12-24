@@ -131,7 +131,7 @@ export function HistoryTimings({ entries }: { entries: readonly HistoryEntry[] }
     <div className="comparison-legend" id="history-timings-legend">
       Everyday dictation timings in milliseconds, kept and deleted with history. The current filters apply.
       Transcription measures work after recording stops (only the remaining work for live chunking), including model setup and retries.
-      Cleanup includes rules and any smart-cleanup attempt, not just successful model work.
+      Cleanup includes rules and any smart-cleanup attempt, not just successful model work. Early cleanup shows only the wait left after recognition.
       Processing total runs from stop or retry to cleaned text, including preparation but excluding recording and insertion.
       Retries have no new recording. Older entries, phone requests and terminal commands may have no measurements.
       Scroll horizontally for all columns.

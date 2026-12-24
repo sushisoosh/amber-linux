@@ -34,7 +34,7 @@ export function InstructionsPage(p: PageProps) {
         <button className="btn" onClick={() => p.go("cleanup")}>Open Cleanup</button>
       </Row>
       <Row label="Shell output is review/copy-only" hint="Shell instructions never automatically paste or execute commands, even if Terminal auto-run is enabled. Review the result before copying it into a terminal. Text instructions use normal delivery. These desktop rules are not applied to phone API requests." />
-      {p.s.instructions.some((r) => r.enabled) && <Row label="Whole dictation" hint="With enabled instructions, streaming chunks are deferred so the first keyword applies once to the entire dictation. This can increase the wait after you stop speaking." />}
+      {p.s.instructions.some((r) => r.enabled) && <Row label="Whole dictation" hint="Live recognition can continue while you speak. The first keyword is applied once to the complete transcript after Stop." />}
     </Section>
     <Section title="Bash example">
       <Row label="bash list all files modified today" hint="Example output: find . -type f -mtime -1. The actual result comes from your selected cleanup model and must be checked.">

@@ -139,11 +139,16 @@ pub fn wav_ms(wav: &[u8]) -> u64 {
 /// One dictation's cancellation, never reset or reused for another run. Native model loading
 /// may not be interruptible; callers must still serialize work and discard stale results.
 #[derive(Clone, Default, Debug)]
-pub struct CancellationToken(Arc<AtomicBool>);
+pub struct CancellationToken(Arc<AtomicBool>, Option<Arc<CancellationToken>>);
 
 impl CancellationToken {
     pub fn cancel(&self) { self.0.store(true, Ordering::Release); }
-    pub fn is_cancelled(&self) -> bool { self.0.load(Ordering::Acquire) }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) || self.1.as_ref().is_some_and(|parent| parent.is_cancelled())
+    }
+
+    /// Discard speculative work independently; cancelling the dictation stops both.
+    pub fn child(&self) -> Self { Self(Default::default(), Some(Arc::new(self.clone()))) }
     pub fn check(&self) -> Result<(), SttError> {
         if self.is_cancelled() {
             Err(SttError::new(ErrorKind::Cancelled, "Dictation cancelled.", "cancelled"))

@@ -112,6 +112,7 @@ impl Core {
 
     pub fn try_update_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
         let _credentials = self.credential_guard();
+        let recording = self.dictation.pipeline_busy();
         let mut s = self.settings.write().unwrap();
         let mut next = s.clone();
         change(&mut next);
@@ -122,6 +123,11 @@ impl Core {
         let next = next.sanitized();
         #[cfg(target_os = "linux")]
         let next = next.for_linux(false);
+        let mut next = next;
+        amber_core::chunking::bind_consent(&s, &mut next);
+        if recording && amber_core::chunking::pipeline_changed(&s, &next) {
+            return Err("Finish or cancel dictation before changing recognition, cleanup or connections.".into());
+        }
         connections::validate_settings(&next)?;
         let revoked: Vec<_> = s.connections.iter().filter(|old| {
             !next.connections.iter().any(|new| old.same_credential_binding(new))
@@ -169,7 +175,7 @@ impl Core {
 
     pub fn set_key_for(&self, provider: &str, base: Option<&str>, key: Option<String>) -> Result<(), String> {
         let _change = self.credential_guard();
-        if amber_core::providers::by_id(provider).is_some() { self.testing.snapshot().ensure_idle()?; }
+        if amber_core::providers::by_id(provider).is_some() { self.ensure_credentials_idle()?; }
         let storage_id = if provider == "custom" {
             let settings = self.settings();
             format!("custom:{}", amber_core::providers::credential_origin(base.unwrap_or(&settings.server.base_url))?)
@@ -198,6 +204,14 @@ impl Core {
         self.credential_changes.lock().unwrap()
     }
 
+    fn ensure_credentials_idle(&self) -> Result<(), String> {
+        self.testing.snapshot().ensure_idle()?;
+        if self.dictation.pipeline_busy() {
+            return Err("Finish or cancel dictation before changing API keys.".into());
+        }
+        Ok(())
+    }
+
     pub fn connection_key(&self, expected: &Connection) -> Result<Option<String>, String> {
         let settings = self.settings.read().unwrap();
         let current = connections::find(&settings.connections, &expected.id)?;
@@ -212,7 +226,7 @@ impl Core {
 
     pub fn set_connection_key(&self, expected: &Connection, key: Option<String>) -> Result<bool, String> {
         let _change = self.credential_guard();
-        self.testing.snapshot().ensure_idle()?;
+        self.ensure_credentials_idle()?;
         let settings = self.settings.read().unwrap();
         let current = connections::find(&settings.connections, &expected.id)?;
         if !current.same_endpoint(expected) { return Err("This connection changed. Reload it before saving a key.".into()); }

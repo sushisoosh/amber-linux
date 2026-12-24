@@ -18,6 +18,9 @@ export function Recorder({ s, phase, phaseMessage, refresh, toast, go, desktop, 
   const processing = phase === "transcribing" || phase === "inserting";
   const active = recording || processing;
   const x11 = desktop.status?.session.toLowerCase() === "x11";
+  const destination = (config: typeof s.server | typeof s.cleanup) => config.connectionId
+    ? s.connections.find((c) => c.id === config.connectionId)?.name ?? "an unavailable connection"
+    : config.provider === "custom" ? config.baseUrl || s.server.baseUrl || "your configured server" : config.provider;
 
   const loadResult = async () => {
     const version = ++resultVersion.current;
@@ -92,8 +95,8 @@ export function Recorder({ s, phase, phaseMessage, refresh, toast, go, desktop, 
         <div className="row recorder-controls">
           <div className="label" role="status" aria-live="polite">
             <div><span className={`dot ${recording || processing ? "starting" : phase === "error" ? "failed" : "ready"}`} />{phaseLabel(phase)}</div>
-            {!compact && <div className="hint">{s.engine === "local" ? `Local recognition: ${s.local.model}` : `Audio is sent to ${s.server.provider === "custom" ? s.server.baseUrl || "your configured server" : s.server.provider}.`}</div>}
-            {!compact && <div className="hint">{!s.cleanup.smart ? "Smart cleanup is off." : s.cleanup.engine === "local" ? "Smart cleanup runs on this PC." : `Recognized text is sent for cleanup to ${s.cleanup.provider === "custom" ? s.cleanup.baseUrl || s.server.baseUrl || "your configured server" : s.cleanup.provider}.`}</div>}
+            {!compact && <div className="hint">{s.engine === "local" ? `Local recognition: ${s.local.model}` : `Audio is sent to ${destination(s.server)} ${s.server.live === "off" ? "after Stop" : "while recording"}.`}</div>}
+            {!compact && <div className="hint">{!s.cleanup.smart ? "Smart cleanup is off." : s.cleanup.engine === "local" ? "Smart cleanup runs on this PC." : `Recognized text is sent for cleanup to ${destination(s.cleanup)}.${s.cleanup.early ? " Partial text may be sent before Stop." : ""}`}</div>}
           </div>
           <div className="recorder-actions">
             <button className="btn primary" disabled={processing || busy || cancelling} onClick={() => void run("toggle_dictation")}>

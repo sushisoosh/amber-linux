@@ -125,6 +125,8 @@ pub struct ServerSettings {
     pub model: String,
     /// Only outgoing recognition audio; local engines and retained recordings stay lossless.
     pub upload_format: UploadFormat,
+    /// Separate from local chunking: sending anything before Stop needs explicit consent.
+    pub live: crate::chunking::Mode,
     /// A server that cannot be reached hands the recording to a downloaded local model -
     /// never the other way round, so the voice only ever stays more private.
     pub local_fallback: bool,
@@ -132,7 +134,7 @@ pub struct ServerSettings {
 
 impl Default for ServerSettings {
     fn default() -> Self {
-        ServerSettings { connection_id: None, provider: "groq".into(), base_url: String::new(), model: "whisper-large-v3-turbo".into(), upload_format: UploadFormat::Wav, local_fallback: true }
+        ServerSettings { connection_id: None, provider: "groq".into(), base_url: String::new(), model: "whisper-large-v3-turbo".into(), upload_format: UploadFormat::Wav, live: Default::default(), local_fallback: true }
     }
 }
 
@@ -330,6 +332,8 @@ pub struct CleanupSettings {
     pub german_commas: bool,
     /// Let a chat model tidy up: self-corrections, false starts, punctuation.
     pub smart: bool,
+    /// Allow a speculative cleanup of the transcript during a pause, before Stop.
+    pub early: bool,
     /// Where that model runs.
     pub engine: EngineKind,
     /// "cpu" or "cuda", see `local::LLM_RUNTIMES`.
@@ -351,6 +355,7 @@ impl Default for CleanupSettings {
             spoken_punctuation: true,
             german_commas: true,
             smart: false,
+            early: false,
             engine: EngineKind::Local,
             local_runtime: "cuda".into(),
             local_model: crate::local::LLM_MODELS[0].id.into(),
@@ -409,6 +414,8 @@ impl Settings {
         self.connections = crate::connections::sanitize(std::mem::take(&mut self.connections));
         self.instructions = crate::instructions::sanitize(std::mem::take(&mut self.instructions));
         if !crate::providers::by_id(&self.server.provider).is_some_and(|p| p.supports_speech()) {
+            self.server.live = Default::default();
+            self.cleanup.early = false;
             self.server.provider = d.server.provider.clone();
             self.server.model = d.server.model.clone();
         }

@@ -61,7 +61,7 @@ export function WelcomePage(p: PageProps) {
             label={`On this PC: ${model.label} on ${rt.label}`}
             hint={
               linux
-                ? `The CPU runtime is built in. ${model.installed ? "The model is installed." : `Model download: ${size(model.sizeMb)}.`} Local recognition works offline after setup.`
+                ? `Whisper is built in. ${model.installed ? "The model is installed." : `Model download: ${size(model.sizeMb)}.`} Local recognition works offline after setup.`
                 : info.hasNvidia
                 ? `Your NVIDIA GPU makes this fast. Download: ${size((rt.installed ? 0 : rt.sizeMb) + (model.installed ? 0 : model.sizeMb))}.`
                 : `Runs on your processor. Download: ${size((rt.installed ? 0 : rt.sizeMb) + (model.installed ? 0 : model.sizeMb))}.`

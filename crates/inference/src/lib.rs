@@ -57,6 +57,15 @@ impl Speech {
         self.threads.store(threads, Ordering::Relaxed);
     }
 
+    fn context_params(&self, model: &SpeechModel) -> WhisperContextParameters<'static> {
+        // whisper-rs defaults to GPU if any workspace consumer enabled it. Always honor
+        // this caller's choice; whisper.cpp keeps a CPU backend if no GPU is available.
+        let mut cp = WhisperContextParameters::default();
+        cp.use_gpu(self.gpu);
+        cp.flash_attn(self.gpu && !model.short_context);
+        cp
+    }
+
     /// Preloads a model. Native loading itself cannot be interrupted; cancellation is checked
     /// before and after it, and the lock remains held until native work really finishes.
     pub fn load(&self, id: &str, cancel: &CancellationToken) -> Result<(), SttError> {
@@ -83,10 +92,7 @@ impl Speech {
                 cancel.check()?;
             }
             *loaded = None;
-            let mut cp = WhisperContextParameters::default();
-            cp.use_gpu(self.gpu);
-            cp.flash_attn(self.gpu && !model.short_context);
-            let ctx = WhisperContext::new_with_params(&model.path, cp);
+            let ctx = WhisperContext::new_with_params(&model.path, self.context_params(model));
             cancel.check()?;
             let ctx = ctx.map_err(|e| failure("The speech model could not be loaded.", e.to_string()))?;
             let mut state = ctx.create_state().map_err(|e| failure("The speech model could not start.", e.to_string()))?;
@@ -343,6 +349,20 @@ mod tests {
 
     fn params(options: &TranscribeOptions, samples: usize, m: &Model, threads: u32) -> ParamsPlan {
         super::params(options, samples, &SpeechModel::whisper(Path::new("."), m), threads)
+    }
+
+    #[test]
+    fn gpu_is_requested_per_owner_and_flash_attention_only_for_full_context() {
+        let stock = SpeechModel::whisper(Path::new("."), local::model("large-v3-turbo-q5_0").unwrap());
+        let tuned = SpeechModel::whisper(Path::new("."), local::model("futo-multilingual-244").unwrap());
+        let cpu = Speech::new(".".into(), 0, false);
+        let gpu = Speech::new(".".into(), 0, true);
+        let stock_cpu = cpu.context_params(&stock);
+        let stock_gpu = gpu.context_params(&stock);
+        let tuned_gpu = gpu.context_params(&tuned);
+        assert!(!stock_cpu.use_gpu && !stock_cpu.flash_attn);
+        assert!(stock_gpu.use_gpu && stock_gpu.flash_attn);
+        assert!(tuned_gpu.use_gpu && !tuned_gpu.flash_attn);
     }
 
     #[test]
