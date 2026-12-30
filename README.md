@@ -11,13 +11,15 @@ desktop releases in this repository yet.
 
 - **Local or hosted recognition:** Whisper, Parakeet, Moonshine, or your chosen provider.
 - **Model library:** verified downloads and offline imports of supported speech models.
-- **Optional cleanup:** local rules, local or hosted language models, and keyword instructions.
-- **Compare results:** replay one recording with different models and cleanup settings.
-- **Private storage:** encrypted credentials, opt-in history, and saved Testing tables.
+- **Optional cleanup:** local rules, local or hosted language models, spoken snippets, and keyword instructions.
+- **Recognize while speaking:** process speech at pauses on supported engines, or stream to Deepgram. Amber delivers one final transcript.
+- **Compare results:** replay a recording with different settings, or compare hosted speech models in batches using the same sample.
+- **Encrypted local storage:** credentials, opt-in history, saved Testing tables, and provider comparison progress.
 
 [Build and install](#build-and-install) | [First run](#first-run) |
 [Desktop support](#linux-desktop-support) | [Speech engines](#speech-engines) |
-[Privacy](#privacy-and-history) | [Development](#development) | [License](#license-and-attribution)
+[Testing](#testing) | [Cleanup](#cleanup) | [Privacy](#privacy-and-history) |
+[Development](#development) | [License](#license-and-attribution)
 
 ## Build and Install
 
@@ -128,7 +130,11 @@ or Windows feature parity. ARM, Flatpak, and AppImage are deferred.
 | Record, review, and copy | Yes | Yes; focus Amber for clipboard access |
 | Dictation shortcuts | Native global shortcuts | Desktop portal when available |
 | Automatic paste | Opt-in, subject to focus/text safeguards | Not implemented; paste manually |
-| Desktop shortcut fallback | `amber-dictation --toggle` / `--cancel` | Same commands; toggle-only |
+| Desktop shortcut fallback | `amber-dictation --toggle` / `--cancel` | Same commands |
+
+Hold-to-record needs shortcut release events. Use toggle mode if your desktop does not
+provide them. The command-line fallback starts and stops in toggle mode only; `--cancel`
+is a separate command.
 
 GNOME 48+ and KDE Plasma 6 are the primary portal targets. On older or missing portal
 backends, bind the commands above in your desktop settings. Tray and notification support
@@ -229,7 +235,24 @@ Windows and standalone-server code does not imply Linux desktop support for thos
 | Own server | your configured endpoint | Compatible `POST /v1/audio/transcriptions` API; HTTPS required except for literal loopback IPs |
 
 Whisper inference is built in; download or import its model weights. Parakeet and
-Moonshine also need the verified ONNX Runtime offered during setup.
+Moonshine also need the verified ONNX Runtime offered during setup. In **Engine**,
+**Spoken languages** and **Vocabulary** are recognition hints, not translation settings.
+Support varies by engine; Parakeet and Moonshine ignore vocabulary hints.
+
+### Audio-input chat models
+
+OpenRouter also supports recognition through its chat completions API: select a model
+that accepts audio and returns text. The Engine picker loads OpenRouter's catalog; you
+can browse the public catalog without a key, but inference needs one. Google Gemini,
+Cerebras, DeepSeek, and local Ollama are selectable through the experimental audio-chat
+adapter. These options require a model and endpoint that accept OpenAI-compatible
+`input_audio` messages; being selectable does not mean they can transcribe. Anthropic
+is selectable in Engine, but its audio transport is not implemented and recognition
+fails before upload. Its text cleanup is supported.
+
+Audio chat sends base64-encoded WAV, not an Opus or Whisper transcription request.
+It runs after Stop and does not retry through a different protocol. Review the result:
+a chat model can invent text or respond to the recording instead of transcribing it.
 
 ### Recognize while speaking
 
@@ -253,10 +276,11 @@ Short recordings may have no live parts. Chunk boundaries can affect accuracy.
   dictation. It discards the draft if speech resumes and only reuses an exact match.
   Snippets and keyword instructions are handled on the complete transcript.
 
-**Privacy and cost:** these two independent server opt-ins can transmit audio or partial
-text **before Stop**, including on cancelled runs. Cancelling cannot recall data or
-charges. Multiple requests and minimum billing increments can increase cost. A failed
-live request is not automatically replayed to a server. Service outages can use the
+**Privacy and cost:** server recognition while speaking and hosted cleanup during pauses
+are separate opt-ins. They can transmit audio or partial text **before Stop**, including
+on cancelled runs. Cancelling cannot recall data or charges. Multiple requests and minimum
+billing increments can increase cost. A failed live request is not automatically replayed
+to a server. Service outages can use the
 configured local fallback. Testing and manual retries use whole recordings. Finish or
 cancel dictation before changing recognition, cleanup or credentials.
 
@@ -295,7 +319,8 @@ The **Engine > Model library** also offers stock Whisper Tiny, Base, Small, Medi
 Large v3 and Turbo variants, including compact Q5, Q8 and F16 weights and selected
 English-only variants. These use the full encoder context; the tuned dictation defaults
 remain unchanged. **Use downloads when finished** can be switched off to download without
-changing the selected model. Downloads remain cancellable and checksum-verified.
+changing the selected model. Downloads are cancellable and checksum-verified. If a
+download is interrupted, start it again to resume, even after restarting Amber.
 
 Parakeet and Moonshine use `transcribe-rs` with CPU ONNX Runtime 1.24.4. Their first download
 also fetches a checksum-pinned Microsoft native runtime package (about 119 MiB); only the
@@ -382,11 +407,11 @@ not reopen the microphone. **Details** shows captured settings, raw/cleaned text
 timings, attempts, and failures.
 
 Testing never pastes, types, changes the clipboard, adds ordinary history/statistics,
-or trains the timing estimator. Choosing a hosted provider still sends audio or text
-to it, including on replay; Testing is not a privacy bypass.
+or trains the timing estimator. Replay does not expand spoken snippets. Choosing a hosted
+provider still sends audio or text to it, including on replay.
 
 <details>
-<summary>Timing interpretation, saved tables, and audio retention</summary>
+<summary>Replay timings, saved tables, and audio retention</summary>
 
 Times are milliseconds. Recognition wall time includes encoding, model loading, and
 retries; combined stage time does not add encoding twice. Testing uses complete recordings,
@@ -404,20 +429,16 @@ a genuinely measured zero remains zero. Existing saved tables gain these columns
 needing to rerun their recordings.
 
 The current table holds up to 20 results; older **unsaved** rows are removed as new tests
-finish. **Clear table** removes only these unsaved rows. Saved tables never expire and
-are not automatically pruned: reaching the 10-table limit refuses new saves instead of
-replacing older tables. The Testing page shows the exact encrypted storage file path.
-If a previously loaded file disappears, reloading retains the loaded tables and reports
-an error instead of silently clearing them; further saves and deletes wait for recovery.
-Restore the original file at the displayed path and reload to retry. A fresh launch with
-no archive cannot distinguish a first use from a file that disappeared before startup.
-Give the table an optional name and choose **Save table & start new** to keep its transcripts,
-configuration and timings across restarts and start an empty table. Up to 10 saved tables
-appear in separate sections below; they can be collapsed or explicitly deleted. Saving and
-deleting use encrypted local storage (`testing-tables.bin`), not plaintext. Linux requires an
-unlocked Secret Service wallet. A failed save leaves the current table intact.
-Unlock the wallet and **Reload saved tables** to recover
-from storage errors. Saved tables are not silently overwritten when the limit is reached.
+finish. **Clear table** removes only these unsaved rows. Choose **Save table & start new**
+to keep the table's transcripts, settings, and timings across restarts. Saved tables can
+be collapsed or explicitly deleted. Amber refuses new saves at the 10-table or 8 MiB
+archive limit rather than overwriting old tables. A failed save leaves the current table intact.
+
+The Testing page shows the full path to its encrypted archive (`testing-tables.bin`).
+On Linux, unlock your Secret Service wallet and use **Reload saved tables** to retry after
+a wallet error. If a previously loaded archive disappears, Amber keeps the loaded tables
+and blocks saves and deletes until you restore the original file and reload. A fresh launch
+with no archive cannot distinguish a first use from a file that disappeared before startup.
 
 Audio stays in memory only, shared across current and saved rows under a 64 MiB budget.
 Replaying a saved row adds a new current row without changing that saved table. Removing
@@ -428,12 +449,44 @@ are unavailable without the original audio.
 
 </details>
 
+### Compare provider models in batches
+
+Once you have a replayable Testing recording, open **Compare provider models**. Choose
+that sample and either one configured provider/credential or all eligible configured
+credentials. Amber starts with speech presets and can add audio-capable models from
+bounded catalog discovery. You can also enter compatible model IDs manually. A catalog
+entry does not guarantee model access or compatibility.
+
+1. Select **Build upload plan**. Planning can fetch catalog metadata but does not upload
+   audio. Review the endpoints, models, and cost estimates before selecting a batch.
+2. Select up to **64 requests** and confirm the uploads. Amber sends the same prepared WAV
+   to each model in sequence. It uses the current language and vocabulary settings, but
+   does not run cleanup, fall back, retry protocols, or change the active engine.
+3. Compare transcripts, wall time, and real-time factor (wall time divided by the prepared
+   speech duration). Faster does not mean more accurate. Estimates are available only for
+   supported Groq presets; unknown costs are not zero, and estimates are not spending caps.
+   Failed or cancelled requests may still be billed. Closing the dialog does not stop a
+   batch; use **Cancel active request and queue**. Cancellation cannot recall uploads.
+
+**Next 64 pending models** prepares another batch from the encrypted queue (up to 4,096
+candidates). Each batch requires confirmation. Failed or interrupted requests require an
+explicit retry. Saved progress contains statuses and timings, not audio or transcripts.
+On Linux it needs an unlocked Secret Service wallet; new requests stop on a save failure.
+After a restart or audio eviction, use a new Testing sample and acknowledge the new sample
+group to continue. Those timings are not directly comparable with the original sample.
+
 ## Cleanup
 
 Under **Cleanup**, rule-based processing handles spoken punctuation, layout, and
-filler words locally. Optional smart cleanup uses a language model to repair
-self-corrections and punctuation, with checks intended to preserve meaning. Review
-important text: those checks do not guarantee a correct transcript.
+filler words locally. **Enable smart cleanup** controls model-based cleanup separately:
+turning it off keeps your model selection and does not turn off local rules. Smart cleanup
+uses a language model to repair self-corrections and punctuation, with checks intended to
+preserve meaning. Review important text: those checks do not guarantee a correct transcript.
+
+**Snippets** replace a spoken phrase with saved text, such as a signature. Say the trigger
+on its own (or prefix it with “snippet”); using it inside a sentence does not expand it.
+Snippets can contain line breaks,
+but multi-line results must be copied and pasted manually on Linux.
 
 Local smart cleanup uses a separately downloaded Linux CPU llama.cpp runtime and
 a selectable GGUF language model, not the Whisper speech model. It runs an authenticated
@@ -466,10 +519,11 @@ Provider lists distinguish speech recognition from cleanup. Named providers offe
 model presets; Own server accepts a model ID, but compatibility with arbitrary model
 parameters is not guaranteed. The Ollama preset connects to `http://127.0.0.1:11434/v1` without a key;
 install Ollama and pull the chosen model separately. Use Own server for a different address.
-Connection checks do not submit inference requests and do not prove that a selected model
-or API key can perform paid inference. Anthropic uses its native Messages protocol.
+Connection checks fetch provider metadata (`/models`, or `/key` for OpenRouter). They
+send no inference request and do not prove that a model or API key can perform inference.
+Anthropic cleanup uses its native Messages protocol.
 
-**Cerebras** is a cleanup-only provider at `https://api.cerebras.ai/v1`. Create an API key
+For **Cerebras** cleanup at `https://api.cerebras.ai/v1`, create an API key
 in the [Cerebras Cloud Console](https://cloud.cerebras.ai), save it under **Credentials >
 Cerebras**, then select **Cleanup > Server with API key > Cerebras**. The default is
 **Qwen 3.8 27B** with reasoning disabled; **GPT OSS 120B** is also available with low
@@ -545,20 +599,25 @@ Ordinary cleanup retains its existing meaning-preservation checks.
 - Local speech recognition stays on this machine after setup. Hosted speech sends
   audio to the selected endpoint; hosted cleanup sends text. A local fallback cannot
   undo an upload already attempted against a server.
-- Credentials, optional history, and explicitly saved Testing tables use encrypted
-  storage with a key in Secret Service. Unlock the wallet for persistence; missing
-  wallet access never enables plaintext credential/history storage.
+- Credentials, optional history, explicitly saved Testing tables, and the provider
+  comparison queue and progress use encrypted storage with a key in Secret Service.
+  Unlock the wallet for persistence; missing wallet access does not enable plaintext storage.
 - History, statistics, and login startup are opt-in on Linux. Ordinary settings,
   diagnostics, timing estimates, and optional statistics are not all encrypted.
   Instruction prompts and custom endpoint URLs should not contain secrets.
 - Copying or pasting replaces the clipboard without restoring its old content.
   Other applications and clipboard managers may read or retain the copied text.
-- Testing audio is held in memory, not saved with comparison tables. Saved tables
-  contain transcripts and settings; delete them explicitly when no longer needed.
+- Testing audio is held in memory. Saved Testing tables contain transcripts and settings;
+  the separate provider comparison queue does not save transcripts. Delete saved tables
+  and clear comparison progress explicitly when no longer needed.
 
 History supports text/program search and combined program, local-date, and insertion-status
 filters. Search terms stay in memory only. **Delete all history** clears the entire
 history, including entries hidden by the current filters.
+
+**Statistics** is separate from history. If enabled, it tracks counts and timings on
+this PC without storing transcripts. Its time-saved figure compares speaking plus waiting
+with an assumed typing speed of 40 words per minute.
 
 ### History and Timing Estimates
 
